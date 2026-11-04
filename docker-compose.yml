@@ -15,7 +15,7 @@ services:
       - ./db_data:/var/lib/postgresql
 
   redis:
-    image: redis:8.10.2-alpine
+    image: redis:8.10.3-alpine
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-password}
     ports:
       - "${REDIS_PORT:-6379}:6379"
