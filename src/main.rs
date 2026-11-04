@@ -15,6 +15,7 @@ mod api;
 mod auth;
 mod battlenet;
 mod characters;
+mod compositions;
 mod config;
 mod db;
 mod guilds;
@@ -337,9 +338,16 @@ mod deploy_smoke_tests {
         );
     }
 
-    async fn insert_user_with_session(state: &AppState) -> (Uuid, Cookie<'static>) {
+    struct TestUser {
+        id: Uuid,
+        cookie: Cookie<'static>,
+        csrf: String,
+    }
+
+    async fn insert_user_with_session(state: &AppState) -> TestUser {
         let user_id = Uuid::new_v4();
         let token = Uuid::new_v4().to_string();
+        let csrf = Uuid::new_v4().to_string();
         let secret = &state.config.security.session_hmac_secret;
 
         sqlx::query("insert into users (id) values ($1)")
@@ -361,19 +369,16 @@ mod deploy_smoke_tests {
         )
         .bind(user_id)
         .bind(crypto::token_hash(secret, HashDomain::Session, &token))
-        .bind(crypto::token_hash(
-            secret,
-            HashDomain::Csrf,
-            &Uuid::new_v4().to_string(),
-        ))
+        .bind(crypto::token_hash(secret, HashDomain::Csrf, &csrf))
         .execute(&state.db_pool)
         .await
         .expect("session should insert");
 
-        (
-            user_id,
-            Cookie::new(state.config.cookie.session_name.clone(), token),
-        )
+        TestUser {
+            id: user_id,
+            cookie: Cookie::new(state.config.cookie.session_name.clone(), token),
+            csrf,
+        }
     }
 
     async fn insert_membership(state: &AppState, guild_id: Uuid, user_id: Uuid, role: &str) {
@@ -387,14 +392,15 @@ mod deploy_smoke_tests {
     }
 
     /// Inserts a character with both snapshots, so responses can be checked for the raw payloads.
-    async fn insert_character(state: &AppState, user_id: Uuid) -> Uuid {
+    async fn insert_character(state: &AppState, guild_id: Uuid, user_id: Uuid) -> Uuid {
         let character_id: Uuid = sqlx::query_scalar(
             r#"
-            insert into characters (user_id, name, region, server, class, race, spec, role, rank)
-            values ($1, $2, 'eu', 'smoke', 'Warrior', 'Human', 'Fury', 'melee', 'main')
+            insert into characters (guild_id, user_id, name, region, server, class, race, spec, role, rank)
+            values ($1, $2, $3, 'eu', 'smoke', 'warrior', 'Human', 'Fury', 'melee', 'main')
             returning id
             "#,
         )
+        .bind(guild_id)
         .bind(user_id)
         .bind(Uuid::new_v4().to_string())
         .fetch_one(&state.db_pool)
@@ -421,12 +427,14 @@ mod deploy_smoke_tests {
     #[ignore = "requires Postgres and Redis; runs in CI"]
     async fn deploy_smoke_applicants_cannot_read_the_roster() {
         let state = migrated_state().await;
-        let (raider_id, raider_cookie) = insert_user_with_session(&state).await;
-        let (applicant_id, applicant_cookie) = insert_user_with_session(&state).await;
+        let raider = insert_user_with_session(&state).await;
+        let applicant = insert_user_with_session(&state).await;
+        let (raider_id, raider_cookie) = (raider.id, raider.cookie);
+        let (applicant_id, applicant_cookie) = (applicant.id, applicant.cookie);
         let guild_id: Uuid = sqlx::query_scalar(
             r#"
-            insert into guilds (name, realm, region, faction, game_version)
-            values ('Smoke', 'smoke', 'eu', 'horde', 'classic')
+            insert into guilds (name, realm, region, faction)
+            values ('Smoke', 'smoke', 'eu', 'horde')
             returning id
             "#,
         )
@@ -435,8 +443,8 @@ mod deploy_smoke_tests {
         .expect("guild should insert");
         insert_membership(&state, guild_id, raider_id, "raider").await;
         insert_membership(&state, guild_id, applicant_id, "applicant").await;
-        let raider_character = insert_character(&state, raider_id).await;
-        let applicant_character = insert_character(&state, applicant_id).await;
+        let raider_character = insert_character(&state, guild_id, raider_id).await;
+        let applicant_character = insert_character(&state, guild_id, applicant_id).await;
 
         let app =
             test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
@@ -495,6 +503,384 @@ mod deploy_smoke_tests {
             !body.contains("secret"),
             "raw snapshots should stay out of API responses"
         );
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_roster_binding_and_compositions_work_end_to_end() {
+        use serde_json::{Value, json};
+
+        let state = migrated_state().await;
+        let admin = insert_user_with_session(&state).await;
+        let raider = insert_user_with_session(&state).await;
+        let applicant = insert_user_with_session(&state).await;
+        let outsider = insert_user_with_session(&state).await;
+        let guild_id: Uuid = sqlx::query_scalar(
+            "insert into guilds (name, realm, region, faction) values ('Smoke', 'smoke', 'eu', 'horde') returning id",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, guild_id, admin.id, "admin").await;
+        insert_membership(&state, guild_id, raider.id, "raider").await;
+        insert_membership(&state, guild_id, applicant.id, "applicant").await;
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        let send = async |user: &TestUser, method: &str, uri: String, body: Option<Value>| {
+            let mut request = test::TestRequest::default()
+                .method(method.parse().expect("method"))
+                .uri(&uri)
+                .cookie(user.cookie.clone())
+                .insert_header(("X-CSRF-Token", user.csrf.clone()));
+            if let Some(body) = body {
+                request = request.set_json(body);
+            }
+            let response = test::call_service(&app, request.to_request()).await;
+            let status = response.status();
+            let bytes = test::read_body(response).await;
+            let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            (status, json)
+        };
+        let character = |version: &str, name: &str, server: Value, player: Value| {
+            json!({
+                "game_version": version, "name": name, "region": "eu", "server": server,
+                "class": "warrior", "race": "Orc", "spec": "Fury", "role": "melee", "rank": "main",
+                "player_name": player,
+            })
+        };
+        let characters_uri = format!("/api/v1/guilds/{guild_id}/characters");
+
+        // An admin adds characters nobody owns yet, in both game versions.
+        let (status, unbound_main) = send(
+            &admin,
+            "POST",
+            characters_uri.clone(),
+            Some(character(
+                "classicann",
+                "Unboundmain",
+                json!("smoke"),
+                json!("Lazykit"),
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{unbound_main}");
+        assert!(unbound_main["character"]["user_id"].is_null());
+        assert_eq!(unbound_main["character"]["player_name"], "Lazykit");
+        let main_id = unbound_main["character"]["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+
+        let (status, unbound_alt) = send(
+            &admin,
+            "POST",
+            characters_uri.clone(),
+            Some(character(
+                "classicann",
+                "Unboundalt",
+                json!("smoke"),
+                json!("lazykit "),
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let alt_id = unbound_alt["character"]["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+
+        // The same name may exist in both versions, and Forever needs no server.
+        let (status, forever) = send(
+            &admin,
+            "POST",
+            characters_uri.clone(),
+            Some(character(
+                "forever",
+                "Unboundmain",
+                Value::Null,
+                Value::Null,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{forever}");
+        let forever_id = forever["character"]["id"].as_str().expect("id").to_string();
+
+        let (status, _) = send(
+            &admin,
+            "POST",
+            characters_uri.clone(),
+            Some(character(
+                "classicann",
+                "unboundMAIN",
+                json!("smoke"),
+                Value::Null,
+            )),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "duplicates are rejected per version"
+        );
+        let (status, _) = send(
+            &admin,
+            "POST",
+            characters_uri.clone(),
+            Some(character(
+                "classicann",
+                "Noserver",
+                Value::Null,
+                Value::Null,
+            )),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "TBC characters need a server"
+        );
+
+        // Raiders add only their own; outsiders and applicants nothing.
+        let (status, own) = send(
+            &raider,
+            "POST",
+            characters_uri.clone(),
+            Some(character(
+                "classicann",
+                "Raidermain",
+                json!("smoke"),
+                json!("Ignored"),
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(own["character"]["user_id"], raider.id.to_string());
+        assert!(own["character"]["player_name"].is_null());
+        let raider_character = own["character"]["id"].as_str().expect("id").to_string();
+
+        let mut for_someone_else = character("classicann", "Sneaky", json!("smoke"), Value::Null);
+        for_someone_else["user_id"] = json!(admin.id);
+        let (status, _) = send(
+            &raider,
+            "POST",
+            characters_uri.clone(),
+            Some(for_someone_else),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for (user, expected) in [
+            (&applicant, StatusCode::FORBIDDEN),
+            (&outsider, StatusCode::NOT_FOUND),
+        ] {
+            let (status, _) = send(
+                user,
+                "POST",
+                characters_uri.clone(),
+                Some(character("classicann", "Nope", json!("smoke"), Value::Null)),
+            )
+            .await;
+            assert_eq!(status, expected);
+        }
+
+        // Raiders cannot touch characters they do not own, the admin can.
+        let main_uri = format!("/api/v1/characters/{main_id}");
+        let (status, _) = send(&raider, "DELETE", main_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let mut edited = character(
+            "classicann",
+            "Unboundmain",
+            json!("smoke"),
+            json!("Lazykit"),
+        );
+        edited["spec"] = json!("Arms");
+        let (status, body) = send(&admin, "PUT", main_uri.clone(), Some(edited)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["character"]["spec"], "Arms");
+
+        // Binding: only leaders, only guild members; the unbound label goes away.
+        let owner_uri = format!("{main_uri}/owner");
+        let bind = |user_id: Uuid| Some(json!({ "user_id": user_id }));
+        let (status, _) = send(&raider, "PUT", owner_uri.clone(), bind(raider.id)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(&admin, "PUT", owner_uri.clone(), bind(outsider.id)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, bound) = send(&admin, "PUT", owner_uri.clone(), bind(applicant.id)).await;
+        assert_eq!(status, StatusCode::OK, "{bound}");
+        assert_eq!(bound["character"]["user_id"], applicant.id.to_string());
+        assert!(bound["character"]["player_name"].is_null());
+        let (status, _) = send(&applicant, "GET", main_uri.clone(), None).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the new owner can see their character"
+        );
+
+        // Rejecting an applicant keeps the character on the roster, unbound again.
+        let reject_uri = format!("/api/v1/guilds/{guild_id}/members/{}", applicant.id);
+        let (status, _) = send(&raider, "DELETE", reject_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&admin, "DELETE", reject_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, after_reject) = send(&admin, "GET", main_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(after_reject["character"]["user_id"].is_null());
+        let (status, _) = send(
+            &admin,
+            "DELETE",
+            format!("/api/v1/guilds/{guild_id}/members/{}", raider.id),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "only applicants can be rejected"
+        );
+
+        // Restore the label so the one-player-per-raid rule below applies to the pair.
+        let (status, _) = send(
+            &admin,
+            "PUT",
+            owner_uri.clone(),
+            Some(json!({ "user_id": null, "player_name": "Lazykit" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Compositions: leaders edit, raiders read.
+        let compositions_uri = format!("/api/v1/guilds/{guild_id}/compositions");
+        let (status, _) = send(
+            &raider,
+            "POST",
+            compositions_uri.clone(),
+            Some(json!({ "game_version": "classicann", "name": "No", "raid_size": 10 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(
+            &admin,
+            "POST",
+            compositions_uri.clone(),
+            Some(json!({ "game_version": "classicann", "name": "No", "raid_size": 15 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, created) = send(
+            &admin,
+            "POST",
+            compositions_uri.clone(),
+            Some(json!({ "game_version": "classicann", "name": "Kara", "raid_size": 10 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            created["composition"]["raids"][0]["slots"]
+                .as_array()
+                .expect("slots")
+                .len(),
+            10
+        );
+        let composition_uri = format!(
+            "{compositions_uri}/{}",
+            created["composition"]["id"].as_str().expect("id")
+        );
+
+        let save = |first: &str, second: Value, revision: i64, raid_size: usize| {
+            let mut slots = vec![Value::Null; raid_size];
+            slots[0] = json!(first);
+            slots[1] = second;
+            Some(json!({
+                "name": "Kara Tuesday",
+                "raid_size": raid_size,
+                "revision": revision,
+                "raids": [{ "title": "Team A", "slots": slots, "bench": [] }],
+            }))
+        };
+
+        // A character from the other game version never fits.
+        let (status, body) = send(
+            &admin,
+            "PUT",
+            composition_uri.clone(),
+            save(&forever_id, Value::Null, 1, 10),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "composition.invalid_raids");
+
+        // Main and alt share a player label, so only one may be in the raid.
+        let (status, _) = send(
+            &admin,
+            "PUT",
+            composition_uri.clone(),
+            save(&main_id, json!(alt_id), 1, 10),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = send(
+            &raider,
+            "PUT",
+            composition_uri.clone(),
+            save(&main_id, json!(raider_character), 1, 10),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, saved) = send(
+            &admin,
+            "PUT",
+            composition_uri.clone(),
+            save(&main_id, json!(raider_character), 1, 10),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["composition"]["revision"], 2);
+        assert_eq!(saved["composition"]["name"], "Kara Tuesday");
+
+        // A second editor holding the old revision is told to reload, not silently overwritten.
+        let (status, stale) = send(
+            &admin,
+            "PUT",
+            composition_uri.clone(),
+            save(&alt_id, Value::Null, 1, 10),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stale["error"]["code"], "composition.revision_conflict");
+
+        // Every supported size saves, and raiders read the result; outsiders and applicants do not.
+        for (revision, size) in (2..).zip([20, 25, 40]) {
+            let (status, body) = send(
+                &admin,
+                "PUT",
+                composition_uri.clone(),
+                save(&main_id, json!(raider_character), revision, size),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, read) = send(&raider, "GET", composition_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["composition"]["raid_size"], 40);
+        let (status, _) = send(&outsider, "GET", composition_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, listed) = send(
+            &raider,
+            "GET",
+            format!("{compositions_uri}?game_version=forever"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["compositions"].as_array().expect("list").len(), 0);
+
+        let (status, _) = send(&admin, "DELETE", composition_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&raider, "GET", composition_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
 

@@ -1,0 +1,1 @@
+-- Irreversible: the previous roster and its Battle.net and Warcraft Logs snapshots were deleted.

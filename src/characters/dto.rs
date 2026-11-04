@@ -47,6 +47,40 @@ impl FromStr for CharacterRank {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameVersion {
+    #[serde(rename = "classicann")]
+    ClassicAnn,
+    #[serde(rename = "forever")]
+    Forever,
+}
+
+impl GameVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassicAnn => "classicann",
+            Self::Forever => "forever",
+        }
+    }
+
+    /// Sources disagree on whether Forever has realms, so its server stays optional.
+    pub fn allows_missing_server(self) -> bool {
+        matches!(self, Self::Forever)
+    }
+}
+
+impl FromStr for GameVersion {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "classicann" => Ok(Self::ClassicAnn),
+            "forever" => Ok(Self::Forever),
+            _ => Err(()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct CharacterResponseDto {
     pub character: CharacterDto,
@@ -60,10 +94,15 @@ pub struct CharactersResponseDto {
 #[derive(Debug, Serialize)]
 pub struct CharacterDto {
     pub id: Uuid,
-    pub user_id: Uuid,
+    pub guild_id: Option<Uuid>,
+    pub game_version: GameVersion,
+    pub user_id: Option<Uuid>,
+    pub player_name: Option<String>,
+    pub owner: Option<CharacterOwnerDto>,
+    pub can_manage: bool,
     pub name: String,
     pub region: String,
-    pub server: String,
+    pub server: Option<String>,
     pub class: String,
     pub race: String,
     pub spec: String,
@@ -74,6 +113,12 @@ pub struct CharacterDto {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CharacterOwnerDto {
+    pub discord_id: String,
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +161,13 @@ pub struct CharacterWarcraftLogsSnapshotDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_version_parses_supported_values() {
+        assert_eq!("classicann".parse(), Ok(GameVersion::ClassicAnn));
+        assert_eq!("forever".parse(), Ok(GameVersion::Forever));
+        assert!("classic1x".parse::<GameVersion>().is_err());
+    }
 
     #[test]
     fn character_role_accepts_known_values() {

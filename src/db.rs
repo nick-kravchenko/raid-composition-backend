@@ -10,10 +10,20 @@ struct EmbeddedSeed {
     up_sql: &'static str,
 }
 
-const EMBEDDED_SEEDS: &[EmbeddedSeed] = &[EmbeddedSeed {
-    name: "20260504_character_roster",
-    up_sql: include_str!("../seeds/20260504_character_roster.up.sql"),
-}];
+const EMBEDDED_SEEDS: &[EmbeddedSeed] = &[
+    EmbeddedSeed {
+        name: "20260504_character_roster",
+        up_sql: include_str!("../seeds/20260504_character_roster.up.sql"),
+    },
+    EmbeddedSeed {
+        name: "20261104_character_roster_guild",
+        up_sql: include_str!("../seeds/20261104_character_roster_guild.up.sql"),
+    },
+    EmbeddedSeed {
+        name: "20261104_character_roster_replace",
+        up_sql: include_str!("../seeds/20261104_character_roster_replace.up.sql"),
+    },
+];
 
 pub async fn connect(config: &DatabaseConfig) -> Result<PgPool, sqlx::Error> {
     let pool = PgPool::connect(&config.url()).await?;

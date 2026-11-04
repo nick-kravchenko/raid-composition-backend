@@ -13,16 +13,9 @@ use crate::{
         dto::BattleNetCharacterSummary,
         normalize::normalize_character,
     },
+    characters::service::load_refreshable_character,
     state::AppState,
 };
-
-#[derive(Debug, FromRow)]
-struct CharacterRow {
-    id: Uuid,
-    name: String,
-    region: String,
-    server: String,
-}
 
 #[derive(Debug, FromRow)]
 struct SnapshotRow {
@@ -116,7 +109,7 @@ async fn refresh_character_snapshot(
     user_id: Uuid,
     character_id: Uuid,
 ) -> Result<SnapshotRow, ApiError> {
-    let character = load_user_character(&state.db_pool, user_id, character_id).await?;
+    let character = load_refreshable_character(&state.db_pool, user_id, character_id).await?;
     let client = BattleNetClient::new(&state.http_client, &state.config.battlenet);
     let realm_slug = character.server.trim().to_ascii_lowercase();
     let region = character.region.trim().to_ascii_lowercase();
@@ -147,27 +140,6 @@ async fn refresh_character_snapshot(
     let summary = normalize_character(&profile, media.as_ref(), &realm_slug, &region);
 
     upsert_snapshot(&state.db_pool, build_snapshot(character.id, summary)).await
-}
-
-async fn load_user_character(
-    db_pool: &PgPool,
-    user_id: Uuid,
-    character_id: Uuid,
-) -> Result<CharacterRow, ApiError> {
-    sqlx::query_as::<_, CharacterRow>(
-        r#"
-        select id, name, region, server
-        from characters
-        where id = $1
-          and user_id = $2
-          and deleted_at is null
-        "#,
-    )
-    .bind(character_id)
-    .bind(user_id)
-    .fetch_optional(db_pool)
-    .await?
-    .ok_or_else(|| ApiError::not_found("character.not_found", "Character was not found."))
 }
 
 pub fn build_snapshot(character_id: Uuid, summary: BattleNetCharacterSummary) -> SnapshotDraft {
@@ -333,7 +305,7 @@ fn snapshot_row_to_dto(row: SnapshotRow) -> BattleNetSnapshotDto {
     }
 }
 
-fn battlenet_bad_gateway(error: BattleNetError) -> ApiError {
+pub(crate) fn battlenet_bad_gateway(error: BattleNetError) -> ApiError {
     eprintln!("battle.net error: {error}");
     ApiError::bad_gateway("battlenet.upstream_failed", "Battle.net request failed.")
 }

@@ -31,6 +31,10 @@ impl GuildRole {
     pub fn can_view_roster(self) -> bool {
         !matches!(self, Self::Applicant)
     }
+
+    pub fn can_manage_roster(self) -> bool {
+        matches!(self, Self::Admin | Self::Officer)
+    }
 }
 
 impl FromStr for GuildRole {
@@ -47,36 +51,12 @@ impl FromStr for GuildRole {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GameVersion {
-    #[serde(rename = "classic1x")]
-    Classic1x,
-    #[serde(rename = "classic")]
-    Classic,
-    #[serde(rename = "classicann")]
-    ClassicAnn,
-}
-
-impl FromStr for GameVersion {
-    type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "classic1x" => Ok(Self::Classic1x),
-            "classic" => Ok(Self::Classic),
-            "classicann" => Ok(Self::ClassicAnn),
-            _ => Err(()),
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateGuildRequestDto {
     pub name: String,
     pub realm: String,
     pub region: String,
     pub faction: String,
-    pub game_version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,7 +65,6 @@ pub struct UpdateGuildRequestDto {
     pub realm: Option<String>,
     pub region: Option<String>,
     pub faction: Option<String>,
-    pub game_version: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,7 +84,6 @@ pub struct GuildDto {
     pub realm: String,
     pub region: String,
     pub faction: String,
-    pub game_version: GameVersion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invite_url: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -187,26 +165,5 @@ mod tests {
         assert!(GuildRole::Officer.is_allowed_promotion_target());
         assert!(!GuildRole::Applicant.is_allowed_promotion_target());
         assert!(!GuildRole::Admin.is_allowed_promotion_target());
-    }
-
-    #[test]
-    fn game_version_accepts_known_values() {
-        assert_eq!(
-            "classic1x".parse::<GameVersion>().expect("game version"),
-            GameVersion::Classic1x
-        );
-        assert_eq!(
-            "classic".parse::<GameVersion>().expect("game version"),
-            GameVersion::Classic
-        );
-        assert_eq!(
-            "classicann".parse::<GameVersion>().expect("game version"),
-            GameVersion::ClassicAnn
-        );
-    }
-
-    #[test]
-    fn game_version_rejects_unknown_values() {
-        assert!("retail".parse::<GameVersion>().is_err());
     }
 }

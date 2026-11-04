@@ -26,3 +26,12 @@ pub async fn update_role(
             .await?,
     )
 }
+
+pub async fn reject(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: web::Path<(Uuid, Uuid)>,
+) -> actix_web::Result<HttpResponse> {
+    let (guild_id, user_id) = path.into_inner();
+    Ok(service::reject_applicant_response(state, req, guild_id, user_id).await?)
+}

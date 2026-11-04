@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     api::error::ApiError,
     auth::service as auth_service,
+    characters::service::{RefreshableCharacter, load_refreshable_character},
     state::AppState,
     warcraftlogs::{
         client::{WarcraftLogsClient, WarcraftLogsError},
@@ -24,14 +25,6 @@ use crate::{
         },
     },
 };
-
-#[derive(Debug, FromRow)]
-struct CharacterRow {
-    id: Uuid,
-    name: String,
-    region: String,
-    server: String,
-}
 
 #[derive(Debug, FromRow)]
 struct SnapshotRow {
@@ -104,7 +97,7 @@ async fn refresh_character_snapshot(
     user_id: Uuid,
     character_id: Uuid,
 ) -> Result<SnapshotRow, ApiError> {
-    let character = load_user_character(&state.db_pool, user_id, character_id).await?;
+    let character = load_refreshable_character(&state.db_pool, user_id, character_id).await?;
     let client = WarcraftLogsClient::new(&state.http_client, &state.config.warcraftlogs);
     let token = client.access_token().await.map_err(wcl_bad_gateway)?;
 
@@ -162,31 +155,10 @@ async fn refresh_character_snapshot(
     upsert_snapshot(&state.db_pool, snapshot).await
 }
 
-async fn load_user_character(
-    db_pool: &PgPool,
-    user_id: Uuid,
-    character_id: Uuid,
-) -> Result<CharacterRow, ApiError> {
-    sqlx::query_as::<_, CharacterRow>(
-        r#"
-        select id, name, region, server
-        from characters
-        where id = $1
-          and user_id = $2
-          and deleted_at is null
-        "#,
-    )
-    .bind(character_id)
-    .bind(user_id)
-    .fetch_optional(db_pool)
-    .await?
-    .ok_or_else(|| ApiError::not_found("character.not_found", "Character was not found."))
-}
-
 async fn fetch_gear(
     client: &WarcraftLogsClient<'_>,
     token: &str,
-    character: &CharacterRow,
+    character: &RefreshableCharacter,
 ) -> Result<Option<Value>, WarcraftLogsError> {
     let recent_report = client
         .query::<RecentReportsResponse>(

@@ -7,7 +7,7 @@ use crate::{
     api::error::ApiError,
     auth::{crypto, discord::avatar_url, service as auth_service},
     guilds::dto::{
-        CreateGuildRequestDto, GameVersion, GuildDto, GuildInviteDto, GuildInviteResponseDto,
+        CreateGuildRequestDto, GuildDto, GuildInviteDto, GuildInviteResponseDto,
         GuildMemberDiscordDto, GuildMemberDto, GuildMembersResponseDto, GuildResponseDto,
         GuildRole, GuildsResponseDto, UpdateGuildMemberRoleRequestDto, UpdateGuildRequestDto,
     },
@@ -23,7 +23,6 @@ struct GuildRow {
     realm: String,
     region: String,
     faction: String,
-    game_version: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
@@ -70,23 +69,22 @@ pub async fn create_guild_response(
         &payload.realm,
         &payload.region,
         &payload.faction,
-        &payload.game_version,
     )?;
 
     let mut transaction = state.db_pool.begin().await?;
     let guild = sqlx::query_as::<_, GuildRow>(
         r#"
         with inserted_guild as (
-            insert into guilds (name, realm, region, faction, game_version)
-            values ($1, $2, $3, $4, $5)
-            returning id, name, realm, region, faction, game_version, created_at, updated_at, deleted_at
+            insert into guilds (name, realm, region, faction)
+            values ($1, $2, $3, $4)
+            returning id, name, realm, region, faction, created_at, updated_at, deleted_at
         ),
         inserted_membership as (
             insert into guild_memberships (guild_id, user_id, role)
-            select id, $6, 'admin' from inserted_guild
+            select id, $5, 'admin' from inserted_guild
             returning guild_id, role
         )
-        select g.id, g.name, g.realm, g.region, g.faction, g.game_version,
+        select g.id, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, m.role as membership_role
         from inserted_guild g
         join inserted_membership m on m.guild_id = g.id
@@ -96,7 +94,6 @@ pub async fn create_guild_response(
     .bind(payload.realm.trim())
     .bind(payload.region.trim().to_ascii_lowercase())
     .bind(payload.faction.trim().to_ascii_lowercase())
-    .bind(payload.game_version.trim().to_ascii_lowercase())
     .bind(context.user_id)
     .fetch_one(&mut *transaction)
     .await?;
@@ -118,7 +115,7 @@ pub async fn list_guilds_response(
     let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
     let guilds = sqlx::query_as::<_, GuildRow>(
         r#"
-        select g.id, g.name, g.realm, g.region, g.faction, g.game_version,
+        select g.id, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role
         from guilds g
         join guild_memberships gm on gm.guild_id = g.id
@@ -183,11 +180,7 @@ pub async fn update_guild_response(
     let realm = payload.realm.as_deref().unwrap_or(&current.realm);
     let region = payload.region.as_deref().unwrap_or(&current.region);
     let faction = payload.faction.as_deref().unwrap_or(&current.faction);
-    let game_version = payload
-        .game_version
-        .as_deref()
-        .unwrap_or(&current.game_version);
-    validate_guild_fields(name, realm, region, faction, game_version)?;
+    validate_guild_fields(name, realm, region, faction)?;
 
     let guild = sqlx::query_as::<_, GuildRow>(
         r#"
@@ -195,11 +188,10 @@ pub async fn update_guild_response(
         set name = $2,
             realm = $3,
             region = $4,
-            faction = $5,
-            game_version = $6
+            faction = $5
         where id = $1
           and deleted_at is null
-        returning id, name, realm, region, faction, game_version, created_at, updated_at, deleted_at,
+        returning id, name, realm, region, faction, created_at, updated_at, deleted_at,
                   'admin'::text as membership_role
         "#,
     )
@@ -208,7 +200,6 @@ pub async fn update_guild_response(
     .bind(realm.trim())
     .bind(region.trim().to_ascii_lowercase())
     .bind(faction.trim().to_ascii_lowercase())
-    .bind(game_version.trim().to_ascii_lowercase())
     .fetch_optional(&state.db_pool)
     .await?
     .ok_or_else(guild_not_found)?;
@@ -445,12 +436,66 @@ pub async fn update_member_role_response(
     ))
 }
 
+/// Turns down an applicant. Characters bound to them in this guild stay on the roster, unbound.
+pub async fn reject_applicant_response(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    guild_id: Uuid,
+    user_id: Uuid,
+) -> Result<HttpResponse, ApiError> {
+    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
+    auth_service::validate_csrf_async(&state, &req, context.session_id).await?;
+    require_admin(&state.db_pool, guild_id, context.user_id).await?;
+
+    let mut transaction = state.db_pool.begin().await?;
+    let result = sqlx::query(
+        r#"
+        update guild_memberships
+        set deleted_at = now()
+        where guild_id = $1
+          and user_id = $2
+          and role = 'applicant'
+          and deleted_at is null
+        "#,
+    )
+    .bind(guild_id)
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await?;
+
+    if result.rows_affected() != 1 {
+        return Err(ApiError::not_found(
+            "guild.member_not_found",
+            "Guild applicant was not found.",
+        ));
+    }
+
+    sqlx::query(
+        r#"
+        update characters
+        set user_id = null
+        where guild_id = $1
+          and user_id = $2
+        "#,
+    )
+    .bind(guild_id)
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+
+    let mut response = HttpResponse::NoContent();
+    if let Some(cookie) = refreshed_cookie {
+        response.cookie(cookie);
+    }
+    Ok(response.finish())
+}
+
 pub fn validate_guild_fields(
     name: &str,
     realm: &str,
     region: &str,
     faction: &str,
-    game_version: &str,
 ) -> Result<(), ApiError> {
     if name.trim().is_empty()
         || realm.trim().is_empty()
@@ -461,10 +506,6 @@ pub fn validate_guild_fields(
         || !matches!(
             faction.trim().to_ascii_lowercase().as_str(),
             "alliance" | "horde"
-        )
-        || !matches!(
-            game_version.trim().to_ascii_lowercase().as_str(),
-            "classic1x" | "classic" | "classicann"
         )
     {
         return Err(ApiError::bad_request(
@@ -542,7 +583,7 @@ async fn load_visible_guild(
 ) -> Result<GuildRow, ApiError> {
     sqlx::query_as::<_, GuildRow>(
         r#"
-        select g.id, g.name, g.realm, g.region, g.faction, g.game_version,
+        select g.id, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role
         from guilds g
         join guild_memberships gm on gm.guild_id = g.id
@@ -575,7 +616,7 @@ pub(crate) async fn require_roster_access(
     pool: &PgPool,
     guild_id: Uuid,
     user_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<GuildRole, ApiError> {
     let role = require_membership(pool, guild_id, user_id).await?;
     if !role.can_view_roster() {
         return Err(ApiError::forbidden(
@@ -584,7 +625,7 @@ pub(crate) async fn require_roster_access(
         ));
     }
 
-    Ok(())
+    Ok(role)
 }
 
 async fn require_membership(
@@ -619,7 +660,6 @@ fn guild_row_to_dto(row: GuildRow, invite_url: Option<String>) -> Result<GuildDt
         realm: row.realm,
         region: row.region,
         faction: row.faction,
-        game_version: parse_game_version(&row.game_version)?,
         invite_url,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -648,10 +688,6 @@ fn member_row_to_dto(row: GuildMemberRow) -> Result<GuildMemberDto, ApiError> {
 }
 
 fn parse_role(value: &str) -> Result<GuildRole, ApiError> {
-    value.parse().map_err(|_| ApiError::internal())
-}
-
-fn parse_game_version(value: &str) -> Result<GameVersion, ApiError> {
     value.parse().map_err(|_| ApiError::internal())
 }
 
@@ -692,39 +728,28 @@ mod tests {
 
     #[test]
     fn validate_guild_fields_rejects_blank_text() {
-        let error =
-            validate_guild_fields(" ", "Draenor", "eu", "horde", "classic").expect_err("invalid");
+        let error = validate_guild_fields(" ", "Draenor", "eu", "horde").expect_err("invalid");
 
         assert_eq!(error.code, "guild.validation_failed");
     }
 
     #[test]
     fn validate_guild_fields_accepts_supported_region_and_faction() {
-        validate_guild_fields("Raid Team", "Draenor", "eu", "horde", "classic1x").expect("valid");
-        validate_guild_fields("Raid Team", "Draenor", "eu", "horde", "classic").expect("valid");
-        validate_guild_fields("Raid Team", "Draenor", "eu", "horde", "classicann").expect("valid");
+        validate_guild_fields("Raid Team", "Draenor", "eu", "horde").expect("valid");
     }
 
     #[test]
     fn validate_guild_fields_rejects_unknown_region() {
-        let error = validate_guild_fields("Raid Team", "Draenor", "moon", "horde", "classic")
-            .expect_err("invalid");
+        let error =
+            validate_guild_fields("Raid Team", "Draenor", "moon", "horde").expect_err("invalid");
 
         assert_eq!(error.code, "guild.validation_failed");
     }
 
     #[test]
     fn validate_guild_fields_rejects_unknown_faction() {
-        let error = validate_guild_fields("Raid Team", "Draenor", "eu", "neutral", "classic")
-            .expect_err("invalid");
-
-        assert_eq!(error.code, "guild.validation_failed");
-    }
-
-    #[test]
-    fn validate_guild_fields_rejects_unknown_game_version() {
-        let error = validate_guild_fields("Raid Team", "Draenor", "eu", "horde", "retail")
-            .expect_err("invalid");
+        let error =
+            validate_guild_fields("Raid Team", "Draenor", "eu", "neutral").expect_err("invalid");
 
         assert_eq!(error.code, "guild.validation_failed");
     }
