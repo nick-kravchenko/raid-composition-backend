@@ -94,7 +94,6 @@ pub struct CharacterBattleNetSnapshotDto {
     pub main_raw_url: Option<String>,
     pub fetched_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
-    pub raw: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -110,7 +109,6 @@ pub struct CharacterWarcraftLogsSnapshotDto {
     pub fetched_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
     pub partial: bool,
-    pub raw: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

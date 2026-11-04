@@ -43,7 +43,6 @@ struct SnapshotRow {
     main_raw_url: Option<String>,
     fetched_at: Option<DateTime<Utc>>,
     error: Option<String>,
-    raw: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +90,6 @@ pub struct BattleNetSnapshotDto {
     pub main_raw_url: Option<String>,
     pub fetched_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
-    pub raw: Option<Value>,
 }
 
 pub async fn refresh_character_battlenet_response(
@@ -288,8 +286,7 @@ async fn upsert_snapshot(
                   avatar_url,
                   main_raw_url,
                   fetched_at,
-                  error,
-                  raw
+                  error
         "#,
     )
     .bind(snapshot.character_id)
@@ -333,7 +330,6 @@ fn snapshot_row_to_dto(row: SnapshotRow) -> BattleNetSnapshotDto {
         main_raw_url: row.main_raw_url,
         fetched_at: row.fetched_at,
         error: row.error,
-        raw: row.raw,
     }
 }
 

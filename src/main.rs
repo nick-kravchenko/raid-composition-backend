@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use actix_cors::Cors;
 use actix_web::middleware::Logger;
 use actix_web::{App, HttpServer, http::header, web};
@@ -19,9 +21,13 @@ mod guilds;
 mod state;
 mod warcraftlogs;
 
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     dotenv().ok();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let config = Config::from_env()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -108,6 +114,8 @@ async fn main() -> std::io::Result<()> {
 
     let http_client = reqwest::Client::builder()
         .user_agent("raid-composition-backend/0.1")
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
         .build()
         .map_err(|error| std::io::Error::other(format!("Failed to create HTTP client: {error}")))?;
     let geoip = GeoIp::open(&config.geoip.database_path);
@@ -152,9 +160,19 @@ fn mask_secret(_value: &str) -> &'static str {
 /// never pick up a developer's .env.
 #[cfg(test)]
 mod deploy_smoke_tests {
-    use actix_web::{App, http::StatusCode, test, web};
+    use actix_web::{App, cookie::Cookie, http::StatusCode, test, web};
+    use uuid::Uuid;
 
-    use crate::{api::routes, auth::geoip::GeoIp, config::Config, db, state::AppState};
+    use crate::{
+        api::routes,
+        auth::{
+            crypto::{self, HashDomain},
+            geoip::GeoIp,
+        },
+        config::Config,
+        db,
+        state::AppState,
+    };
 
     async fn migrated_state() -> web::Data<AppState> {
         let config = Config::from_env().expect("deploy smoke environment should be complete");
@@ -254,6 +272,229 @@ mod deploy_smoke_tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_oauth_callback_requires_the_browser_that_started_login() {
+        let state = migrated_state().await;
+        let secret = state.config.security.session_hmac_secret.clone();
+        let db_pool = state.db_pool.clone();
+        let app = test::init_service(App::new().app_data(state).service(routes::api_v1())).await;
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/auth/discord/url")
+                .to_request(),
+        )
+        .await;
+        let cookie = response
+            .response()
+            .cookies()
+            .find(|cookie| cookie.name() == "oauth_state")
+            .expect("login start should set the OAuth state cookie")
+            .into_owned();
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(
+            cookie.max_age(),
+            Some(actix_web::cookie::time::Duration::minutes(10))
+        );
+        let body: serde_json::Value = test::read_body_json(response).await;
+        let url = url::Url::parse(body["url"].as_str().expect("url")).expect("valid url");
+        let oauth_state = url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .expect("authorization url should carry state")
+            .1
+            .into_owned();
+        assert_eq!(cookie.value(), oauth_state);
+
+        for browser_cookie in [None, Some(Cookie::new("oauth_state", "another-browser"))] {
+            let mut request = test::TestRequest::post()
+                .uri("/api/v1/auth/discord/callback")
+                .set_json(serde_json::json!({ "code": "code", "state": oauth_state }));
+            if let Some(browser_cookie) = browser_cookie {
+                request = request.cookie(browser_cookie);
+            }
+            let response = test::call_service(&app, request.to_request()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(body["error"]["code"], "auth.invalid_oauth_state");
+        }
+
+        let state_hash = crypto::token_hash(&secret, HashDomain::OAuthState, &oauth_state);
+        let consumed: bool = sqlx::query_scalar(
+            "select consumed_at is not null from oauth_states where state_hash = $1",
+        )
+        .bind(state_hash)
+        .fetch_one(&db_pool)
+        .await
+        .expect("oauth state should exist");
+        assert!(
+            !consumed,
+            "a rejected callback should not burn the real browser's login attempt"
+        );
+    }
+
+    async fn insert_user_with_session(state: &AppState) -> (Uuid, Cookie<'static>) {
+        let user_id = Uuid::new_v4();
+        let token = Uuid::new_v4().to_string();
+        let secret = &state.config.security.session_hmac_secret;
+
+        sqlx::query("insert into users (id) values ($1)")
+            .bind(user_id)
+            .execute(&state.db_pool)
+            .await
+            .expect("user should insert");
+        sqlx::query("insert into discord_identities (user_id, discord_user_id) values ($1, $2)")
+            .bind(user_id)
+            .bind(Uuid::new_v4().to_string())
+            .execute(&state.db_pool)
+            .await
+            .expect("discord identity should insert");
+        sqlx::query(
+            r#"
+            insert into user_sessions (user_id, token_hash, csrf_token_hash, expires_at)
+            values ($1, $2, $3, now() + interval '1 day')
+            "#,
+        )
+        .bind(user_id)
+        .bind(crypto::token_hash(secret, HashDomain::Session, &token))
+        .bind(crypto::token_hash(
+            secret,
+            HashDomain::Csrf,
+            &Uuid::new_v4().to_string(),
+        ))
+        .execute(&state.db_pool)
+        .await
+        .expect("session should insert");
+
+        (
+            user_id,
+            Cookie::new(state.config.cookie.session_name.clone(), token),
+        )
+    }
+
+    async fn insert_membership(state: &AppState, guild_id: Uuid, user_id: Uuid, role: &str) {
+        sqlx::query("insert into guild_memberships (guild_id, user_id, role) values ($1, $2, $3)")
+            .bind(guild_id)
+            .bind(user_id)
+            .bind(role)
+            .execute(&state.db_pool)
+            .await
+            .expect("membership should insert");
+    }
+
+    /// Inserts a character with both snapshots, so responses can be checked for the raw payloads.
+    async fn insert_character(state: &AppState, user_id: Uuid) -> Uuid {
+        let character_id: Uuid = sqlx::query_scalar(
+            r#"
+            insert into characters (user_id, name, region, server, class, race, spec, role, rank)
+            values ($1, $2, 'eu', 'smoke', 'Warrior', 'Human', 'Fury', 'melee', 'main')
+            returning id
+            "#,
+        )
+        .bind(user_id)
+        .bind(Uuid::new_v4().to_string())
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("character should insert");
+
+        for snapshot_table in [
+            "character_battlenet_snapshots",
+            "character_warcraftlogs_snapshots",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                r#"insert into {snapshot_table} (character_id, raw) values ($1, '{{"secret": 1}}')"#
+            )))
+            .bind(character_id)
+            .execute(&state.db_pool)
+            .await
+            .expect("snapshot should insert");
+        }
+
+        character_id
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_applicants_cannot_read_the_roster() {
+        let state = migrated_state().await;
+        let (raider_id, raider_cookie) = insert_user_with_session(&state).await;
+        let (applicant_id, applicant_cookie) = insert_user_with_session(&state).await;
+        let guild_id: Uuid = sqlx::query_scalar(
+            r#"
+            insert into guilds (name, realm, region, faction, game_version)
+            values ('Smoke', 'smoke', 'eu', 'horde', 'classic')
+            returning id
+            "#,
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, guild_id, raider_id, "raider").await;
+        insert_membership(&state, guild_id, applicant_id, "applicant").await;
+        let raider_character = insert_character(&state, raider_id).await;
+        let applicant_character = insert_character(&state, applicant_id).await;
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        let status_for = async |uri: String, cookie: &Cookie<'static>| {
+            let request = test::TestRequest::get()
+                .uri(&uri)
+                .cookie(cookie.clone())
+                .to_request();
+            test::call_service(&app, request).await.status()
+        };
+        let guild = format!("/api/v1/guilds/{guild_id}");
+        let members = format!("{guild}/members");
+        let characters = format!("{guild}/characters");
+        let raider_character_uri = format!("/api/v1/characters/{raider_character}");
+        let applicant_character_uri = format!("/api/v1/characters/{applicant_character}");
+
+        for (uri, expected) in [
+            (&guild, StatusCode::OK),
+            (&members, StatusCode::FORBIDDEN),
+            (&characters, StatusCode::FORBIDDEN),
+            (&raider_character_uri, StatusCode::NOT_FOUND),
+            (&applicant_character_uri, StatusCode::OK),
+        ] {
+            assert_eq!(
+                status_for(uri.clone(), &applicant_cookie).await,
+                expected,
+                "applicant GET {uri}"
+            );
+        }
+        for uri in [
+            &guild,
+            &members,
+            &characters,
+            &raider_character_uri,
+            &applicant_character_uri,
+        ] {
+            assert_eq!(
+                status_for(uri.clone(), &raider_cookie).await,
+                StatusCode::OK,
+                "raider GET {uri}"
+            );
+        }
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&characters)
+                .cookie(raider_cookie.clone())
+                .to_request(),
+        )
+        .await;
+        let body = test::read_body(response).await;
+        let body = std::str::from_utf8(&body).expect("utf-8 body");
+        assert!(body.contains(&raider_character.to_string()));
+        assert!(
+            !body.contains("secret"),
+            "raw snapshots should stay out of API responses"
+        );
     }
 }
 

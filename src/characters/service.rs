@@ -1,7 +1,7 @@
 use actix_web::{HttpRequest, HttpResponse, web};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::{
@@ -11,6 +11,7 @@ use crate::{
         CharacterBattleNetSnapshotDto, CharacterDto, CharacterRank, CharacterResponseDto,
         CharacterRole, CharacterWarcraftLogsSnapshotDto, CharactersResponseDto,
     },
+    guilds::service as guild_service,
     state::AppState,
 };
 
@@ -46,7 +47,6 @@ struct CharacterRow {
     battlenet_main_raw_url: Option<String>,
     battlenet_fetched_at: Option<DateTime<Utc>>,
     battlenet_error: Option<String>,
-    battlenet_raw: Option<Value>,
     battlenet_created_at: Option<DateTime<Utc>>,
     battlenet_updated_at: Option<DateTime<Utc>>,
     warcraftlogs_snapshot_character_id: Option<Uuid>,
@@ -59,7 +59,6 @@ struct CharacterRow {
     warcraftlogs_fetched_at: Option<DateTime<Utc>>,
     warcraftlogs_error: Option<String>,
     warcraftlogs_partial: Option<bool>,
-    warcraftlogs_raw: Option<Value>,
     warcraftlogs_created_at: Option<DateTime<Utc>>,
     warcraftlogs_updated_at: Option<DateTime<Utc>>,
 }
@@ -70,7 +69,7 @@ pub async fn list_guild_characters_response(
     guild_id: Uuid,
 ) -> Result<HttpResponse, ApiError> {
     let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
-    require_guild_membership(&state.db_pool, guild_id, context.user_id).await?;
+    guild_service::require_roster_access(&state.db_pool, guild_id, context.user_id).await?;
 
     let characters = sqlx::query_as::<_, CharacterRow>(sqlx::AssertSqlSafe(format!(
         r#"
@@ -126,6 +125,7 @@ pub async fn get_character_response(
                 join guilds g on g.id = viewer.guild_id
                 where viewer.user_id = $2
                   and owner.user_id = c.user_id
+                  and viewer.role <> 'applicant'
                   and viewer.deleted_at is null
                   and owner.deleted_at is null
                   and g.deleted_at is null
@@ -147,37 +147,6 @@ pub async fn get_character_response(
             character: character_row_to_dto(character)?,
         },
     ))
-}
-
-async fn require_guild_membership(
-    pool: &PgPool,
-    guild_id: Uuid,
-    user_id: Uuid,
-) -> Result<(), ApiError> {
-    let membership = sqlx::query_scalar::<_, i32>(
-        r#"
-        select 1
-        from guild_memberships gm
-        join guilds g on g.id = gm.guild_id
-        where gm.guild_id = $1
-          and gm.user_id = $2
-          and gm.deleted_at is null
-          and g.deleted_at is null
-        "#,
-    )
-    .bind(guild_id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-
-    if membership.is_none() {
-        return Err(ApiError::not_found(
-            "guild.not_found",
-            "Guild was not found.",
-        ));
-    }
-
-    Ok(())
 }
 
 fn select_character_columns() -> &'static str {
@@ -212,7 +181,6 @@ fn select_character_columns() -> &'static str {
         b.main_raw_url as battlenet_main_raw_url,
         b.fetched_at as battlenet_fetched_at,
         b.error as battlenet_error,
-        b.raw as battlenet_raw,
         b.created_at as battlenet_created_at,
         b.updated_at as battlenet_updated_at,
         w.character_id as warcraftlogs_snapshot_character_id,
@@ -225,7 +193,6 @@ fn select_character_columns() -> &'static str {
         w.fetched_at as warcraftlogs_fetched_at,
         w.error as warcraftlogs_error,
         w.partial as warcraftlogs_partial,
-        w.raw as warcraftlogs_raw,
         w.created_at as warcraftlogs_created_at,
         w.updated_at as warcraftlogs_updated_at
     "#
@@ -278,7 +245,6 @@ fn battlenet_snapshot_to_dto(
         main_raw_url: row.battlenet_main_raw_url.clone(),
         fetched_at: row.battlenet_fetched_at,
         error: row.battlenet_error.clone(),
-        raw: row.battlenet_raw.clone(),
         created_at: row.battlenet_created_at.ok_or_else(ApiError::internal)?,
         updated_at: row.battlenet_updated_at.ok_or_else(ApiError::internal)?,
     }))
@@ -303,7 +269,6 @@ fn warcraftlogs_snapshot_to_dto(
         fetched_at: row.warcraftlogs_fetched_at,
         error: row.warcraftlogs_error.clone(),
         partial: row.warcraftlogs_partial.ok_or_else(ApiError::internal)?,
-        raw: row.warcraftlogs_raw.clone(),
         created_at: row.warcraftlogs_created_at.ok_or_else(ApiError::internal)?,
         updated_at: row.warcraftlogs_updated_at.ok_or_else(ApiError::internal)?,
     }))

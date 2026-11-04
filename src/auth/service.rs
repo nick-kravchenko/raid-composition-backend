@@ -26,6 +26,7 @@ use crate::{
 const SESSION_TTL_DAYS: i64 = 30;
 const OAUTH_STATE_TTL_MINUTES: i64 = 10;
 const SESSION_REFRESH_THROTTLE_MINUTES: i64 = 5;
+const OAUTH_STATE_COOKIE_NAME: &str = "oauth_state";
 
 #[derive(Debug, Serialize)]
 pub struct DiscordAuthUrlResponseDto {
@@ -144,7 +145,7 @@ pub struct LoginSession {
 pub async fn get_discord_auth_url(
     state: web::Data<AppState>,
     req: HttpRequest,
-) -> Result<web::Json<DiscordAuthUrlResponseDto>, ApiError> {
+) -> Result<HttpResponse, ApiError> {
     let raw_state = crypto::random_token(32);
     let state_hash = crypto::token_hash(
         &state.config.security.session_hmac_secret,
@@ -179,9 +180,13 @@ pub async fn get_discord_auth_url(
     )
     .await?;
 
-    Ok(web::Json(DiscordAuthUrlResponseDto {
-        url: state.config.discord.authorization_url(&raw_state),
-    }))
+    // Ties the OAuth flow to this browser, so a callback link crafted by someone else cannot log the
+    // visitor into the attacker's account.
+    Ok(HttpResponse::Ok()
+        .cookie(oauth_state_cookie(&state.config.cookie, &raw_state, false))
+        .json(DiscordAuthUrlResponseDto {
+            url: state.config.discord.authorization_url(&raw_state),
+        }))
 }
 
 pub async fn handle_discord_callback(
@@ -193,6 +198,17 @@ pub async fn handle_discord_callback(
         return Err(ApiError::bad_request(
             "validation.invalid_request",
             "Request payload is invalid.",
+        ));
+    }
+
+    let browser_state = req.cookie(OAUTH_STATE_COOKIE_NAME);
+    if !oauth_state_matches_browser(
+        browser_state.as_ref().map(|cookie| cookie.value()),
+        &payload.state,
+    ) {
+        return Err(ApiError::bad_request(
+            "auth.invalid_oauth_state",
+            "OAuth state is invalid or expired.",
         ));
     }
 
@@ -242,6 +258,7 @@ pub async fn handle_discord_callback(
             &login_session.csrf_token,
             false,
         ))
+        .cookie(oauth_state_cookie(&state.config.cookie, "", true))
         .finish();
 
     Ok(response)
@@ -517,6 +534,10 @@ pub async fn refresh_csrf_response(
     Ok(response
         .cookie(csrf_cookie(&state.config.cookie, &csrf_token, false))
         .finish())
+}
+
+fn oauth_state_matches_browser(browser_state: Option<&str>, callback_state: &str) -> bool {
+    browser_state.is_some_and(|value| crypto::constant_time_eq(value, callback_state))
 }
 
 async fn consume_oauth_state(pool: &PgPool, config: &Config, state: &str) -> Result<(), ApiError> {
@@ -1090,11 +1111,26 @@ fn safe_session_from_row(row: SessionRow, current_session_id: Uuid) -> SafeSessi
 }
 
 fn session_cookie(config: &CookieConfig, value: &str, remove: bool) -> Cookie<'static> {
-    build_cookie(config, &config.session_name, value, true, remove)
+    let max_age = cookie_max_age(CookieDuration::days(SESSION_TTL_DAYS), remove);
+    build_cookie(config, &config.session_name, value, true, max_age)
 }
 
 fn csrf_cookie(config: &CookieConfig, value: &str, remove: bool) -> Cookie<'static> {
-    build_cookie(config, &config.csrf_name, value, false, remove)
+    let max_age = cookie_max_age(CookieDuration::days(SESSION_TTL_DAYS), remove);
+    build_cookie(config, &config.csrf_name, value, false, max_age)
+}
+
+fn oauth_state_cookie(config: &CookieConfig, value: &str, remove: bool) -> Cookie<'static> {
+    let max_age = cookie_max_age(CookieDuration::minutes(OAUTH_STATE_TTL_MINUTES), remove);
+    build_cookie(config, OAUTH_STATE_COOKIE_NAME, value, true, max_age)
+}
+
+fn cookie_max_age(lifetime: CookieDuration, remove: bool) -> CookieDuration {
+    if remove {
+        CookieDuration::seconds(0)
+    } else {
+        lifetime
+    }
 }
 
 fn build_cookie(
@@ -1102,14 +1138,8 @@ fn build_cookie(
     name: &str,
     value: &str,
     http_only: bool,
-    remove: bool,
+    max_age: CookieDuration,
 ) -> Cookie<'static> {
-    let max_age = if remove {
-        CookieDuration::seconds(0)
-    } else {
-        CookieDuration::days(SESSION_TTL_DAYS)
-    };
-
     let mut builder = Cookie::build(name.to_string(), value.to_string())
         .path("/")
         .http_only(http_only)

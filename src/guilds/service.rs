@@ -344,7 +344,7 @@ pub async fn list_members_response(
     guild_id: Uuid,
 ) -> Result<HttpResponse, ApiError> {
     let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
-    require_membership(&state.db_pool, guild_id, context.user_id).await?;
+    require_roster_access(&state.db_pool, guild_id, context.user_id).await?;
 
     let members = sqlx::query_as::<_, GuildMemberRow>(
         r#"
@@ -565,6 +565,22 @@ async fn require_admin(pool: &PgPool, guild_id: Uuid, user_id: Uuid) -> Result<(
         return Err(ApiError::forbidden(
             "guild.admin_required",
             "Guild admin permission is required.",
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn require_roster_access(
+    pool: &PgPool,
+    guild_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let role = require_membership(pool, guild_id, user_id).await?;
+    if !role.can_view_roster() {
+        return Err(ApiError::forbidden(
+            "guild.roster_access_required",
+            "Guild roster is not available to applicants.",
         ));
     }
 

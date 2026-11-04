@@ -45,7 +45,6 @@ struct SnapshotRow {
     fetched_at: Option<DateTime<Utc>>,
     error: Option<String>,
     partial: bool,
-    raw: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +78,6 @@ pub struct WarcraftLogsSnapshotDto {
     pub fetched_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
     pub partial: bool,
-    pub raw: Option<Value>,
 }
 
 pub async fn refresh_character_warcraftlogs_response(
@@ -319,8 +317,7 @@ async fn upsert_snapshot(
                   total_kills,
                   fetched_at,
                   error,
-                  partial,
-                  raw
+                  partial
         "#,
     )
     .bind(snapshot.character_id)
@@ -350,7 +347,6 @@ fn snapshot_row_to_dto(row: SnapshotRow) -> WarcraftLogsSnapshotDto {
         fetched_at: row.fetched_at,
         error: row.error,
         partial: row.partial,
-        raw: row.raw,
     }
 }
 

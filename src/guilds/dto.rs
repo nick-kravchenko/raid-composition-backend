@@ -26,6 +26,11 @@ impl GuildRole {
     pub fn is_allowed_promotion_target(self) -> bool {
         matches!(self, Self::Raider | Self::Officer)
     }
+
+    /// Applicants joined through a shareable link and have not been vetted yet.
+    pub fn can_view_roster(self) -> bool {
+        !matches!(self, Self::Applicant)
+    }
 }
 
 impl FromStr for GuildRole {

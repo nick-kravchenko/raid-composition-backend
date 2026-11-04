@@ -100,6 +100,12 @@ Optional seed variables:
 | --- | --- | --- |
 | `RUN_DB_SEEDS` | `false` | Runs embedded SQL seed files from `seeds/` after migrations during API startup. |
 
+Optional logging variables:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RUST_LOG` | `info` | `env_logger` filter for request and library logs. |
+
 Battle.net and Warcraft Logs refreshes read the character's `server` and `region` from the database row. There are no separate realm or region environment variables for those refresh paths.
 
 The API requires every required variable above to be present, non-empty, and valid at startup. Ports must be non-zero `u16` values. Missing, malformed, or weak auth configuration stops the server before it binds an HTTP port.
