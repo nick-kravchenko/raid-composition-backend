@@ -16,3 +16,6 @@ Thumbs.db
 
 # DB files
 /db_data
+
+# Local environment files
+.env
