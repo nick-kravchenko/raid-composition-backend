@@ -147,6 +147,116 @@ fn mask_secret(_value: &str) -> &'static str {
     "***"
 }
 
+/// Boot-path checks against real Postgres and Redis, using the same configuration as production.
+/// Run in CI with `cargo test deploy_smoke -- --ignored`; they read the environment only, so they
+/// never pick up a developer's .env.
+#[cfg(test)]
+mod deploy_smoke_tests {
+    use actix_web::{App, http::StatusCode, test, web};
+
+    use crate::{api::routes, auth::geoip::GeoIp, config::Config, db, state::AppState};
+
+    async fn migrated_state() -> web::Data<AppState> {
+        let config = Config::from_env().expect("deploy smoke environment should be complete");
+        let db_pool = db::connect(&config.database)
+            .await
+            .expect("database should be reachable");
+        db::run_migrations(&db_pool)
+            .await
+            .expect("migrations should apply");
+        let redis_client = redis::Client::open(config.redis.url()).expect("redis url");
+        let geoip = GeoIp::open(&config.geoip.database_path);
+
+        web::Data::new(AppState {
+            config,
+            db_pool,
+            redis_client,
+            http_client: reqwest::Client::new(),
+            geoip,
+        })
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_migrations_create_the_schema_and_are_repeatable() {
+        let state = migrated_state().await;
+
+        db::run_migrations(&state.db_pool)
+            .await
+            .expect("re-running migrations should be a no-op");
+
+        for table in [
+            "users",
+            "user_sessions",
+            "guilds",
+            "guild_memberships",
+            "characters",
+        ] {
+            let exists: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+                .bind(format!("public.{table}"))
+                .fetch_one(&state.db_pool)
+                .await
+                .expect("schema lookup should query");
+            assert!(exists, "table {table} should exist");
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_health_endpoints_reach_dependencies() {
+        let state = migrated_state().await;
+        let app = test::init_service(App::new().app_data(state).service(routes::api_v1())).await;
+
+        for uri in [
+            "/api/v1/health",
+            "/api/v1/health/postgres",
+            "/api/v1/health/redis",
+        ] {
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_login_start_writes_against_the_real_schema() {
+        let state = migrated_state().await;
+        let app = test::init_service(App::new().app_data(state).service(routes::api_v1())).await;
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/auth/discord/url")
+                .to_request(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert!(
+            body["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://discord.com/oauth2/authorize"))
+        );
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_protected_route_rejects_anonymous_requests() {
+        let state = migrated_state().await;
+        let app = test::init_service(App::new().app_data(state).service(routes::api_v1())).await;
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/v1/guilds").to_request(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
 #[cfg(test)]
 mod warcraftlogs_tests {
     use serde_json::json;
@@ -207,10 +317,7 @@ mod warcraftlogs_tests {
         }))
         .expect("classID should decode");
 
-        assert_eq!(
-            response.character_data.character.unwrap().class_id,
-            8
-        );
+        assert_eq!(response.character_data.character.unwrap().class_id, 8);
     }
 
     #[test]
