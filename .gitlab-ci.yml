@@ -29,6 +29,8 @@ default:
 
 variables:
   IMAGE: '${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}'
+  # Build layers, including compiled dependencies; overwritten by each default branch build.
+  CACHE: '${CI_REGISTRY_IMAGE}:buildcache'
   # In-cluster GitLab endpoint: plain HTTP inside the cluster, no dependency on the edge Caddy CA.
   GITLAB_INTERNAL_URL: 'http://gitlab-webservice-default.gitlab.svc.cluster.local:8181'
   GITOPS_REPOSITORY: '${GITLAB_INTERNAL_URL}/root/homelab-infra.git'
@@ -122,8 +124,11 @@ build-image:
       # Branches prove the image builds; only the default branch publishes the immutable SHA tag.
       if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
         OUTPUT="type=image,name=${IMAGE},push=true"
+        # Branches read the cache; only the default branch writes it. A failed export never fails the build.
+        set -- --export-cache "type=registry,ref=${CACHE},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"
       else
         OUTPUT="type=image,name=${IMAGE},push=false"
+        set --
       fi
       buildctl-daemonless.sh build \
         --progress=plain \
@@ -133,6 +138,9 @@ build-image:
         --opt filename=Dockerfile \
         --opt label:org.opencontainers.image.revision="$CI_COMMIT_SHA" \
         --opt label:org.opencontainers.image.source="$CI_PROJECT_URL" \
+        --opt build-arg:CARGO_BUILD_JOBS="$KUBERNETES_CPU_LIMIT" \
+        --import-cache "type=registry,ref=${CACHE}" \
+        "$@" \
         --output "$OUTPUT"
 
 promote:
