@@ -87,6 +87,9 @@ pub fn decrypt_token(key: &[u8; 32], envelope: &str) -> Result<String, ApiError>
         .decode(ciphertext.unwrap_or_default())
         .map_err(|_| ApiError::internal())?;
 
+    if nonce.len() != 24 {
+        return Err(ApiError::internal());
+    }
     let cipher = XChaCha20Poly1305::new(key.into());
     let plaintext = cipher
         .decrypt(XNonce::from_slice(&nonce), ciphertext.as_ref())
@@ -108,6 +111,11 @@ mod tests {
             token_hash(secret, HashDomain::Session, token),
             token_hash(secret, HashDomain::Csrf, token)
         );
+    }
+
+    #[test]
+    fn malformed_nonce_is_rejected_without_panicking() {
+        assert!(decrypt_token(&[7_u8; 32], "v1:AA:AA").is_err());
     }
 
     #[test]

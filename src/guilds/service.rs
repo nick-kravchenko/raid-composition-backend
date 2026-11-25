@@ -7,9 +7,9 @@ use crate::{
     api::error::ApiError,
     auth::{crypto, discord::avatar_url, service as auth_service},
     guilds::dto::{
-        CreateGuildRequestDto, GuildDto, GuildInviteDto, GuildInviteResponseDto,
-        GuildMemberDiscordDto, GuildMemberDto, GuildMembersResponseDto, GuildResponseDto,
-        GuildRole, GuildsResponseDto, UpdateGuildMemberRoleRequestDto, UpdateGuildRequestDto,
+        GuildDto, GuildInviteDto, GuildInviteResponseDto, GuildMemberDiscordDto, GuildMemberDto,
+        GuildMembersResponseDto, GuildResponseDto, GuildRole, GuildsResponseDto,
+        UpdateGuildMemberRoleRequestDto, UpdateGuildRequestDto,
     },
     state::AppState,
 };
@@ -55,57 +55,6 @@ struct InviteGuildRow {
 #[derive(Debug, FromRow)]
 struct GuildInviteRow {
     code: String,
-}
-
-pub async fn create_guild_response(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    payload: CreateGuildRequestDto,
-) -> Result<HttpResponse, ApiError> {
-    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
-    auth_service::validate_csrf_async(&state, &req, context.session_id).await?;
-    validate_guild_fields(
-        &payload.name,
-        &payload.realm,
-        &payload.region,
-        &payload.faction,
-    )?;
-
-    let mut transaction = state.db_pool.begin().await?;
-    let guild = sqlx::query_as::<_, GuildRow>(
-        r#"
-        with inserted_guild as (
-            insert into guilds (name, realm, region, faction)
-            values ($1, $2, $3, $4)
-            returning id, name, realm, region, faction, created_at, updated_at, deleted_at
-        ),
-        inserted_membership as (
-            insert into guild_memberships (guild_id, user_id, role)
-            select id, $5, 'admin' from inserted_guild
-            returning guild_id, role
-        )
-        select g.id, g.name, g.realm, g.region, g.faction,
-               g.created_at, g.updated_at, g.deleted_at, m.role as membership_role
-        from inserted_guild g
-        join inserted_membership m on m.guild_id = g.id
-        "#,
-    )
-    .bind(payload.name.trim())
-    .bind(payload.realm.trim())
-    .bind(payload.region.trim().to_ascii_lowercase())
-    .bind(payload.faction.trim().to_ascii_lowercase())
-    .bind(context.user_id)
-    .fetch_one(&mut *transaction)
-    .await?;
-    transaction.commit().await?;
-
-    Ok(json_response(
-        HttpResponse::Created(),
-        refreshed_cookie,
-        GuildResponseDto {
-            guild: guild_row_to_dto(guild, None)?,
-        },
-    ))
 }
 
 pub async fn list_guilds_response(
@@ -436,7 +385,8 @@ pub async fn update_member_role_response(
     ))
 }
 
-/// Turns down an applicant. Characters bound to them in this guild stay on the roster, unbound.
+/// Turns down an applicant. Manually bound characters stay on the roster, unbound; ownership that
+/// Battle.net verified is independent of guild membership and is kept.
 pub async fn reject_applicant_response(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -472,10 +422,13 @@ pub async fn reject_applicant_response(
 
     sqlx::query(
         r#"
-        update characters
+        update characters c
         set user_id = null
-        where guild_id = $1
-          and user_id = $2
+        where c.guild_id = $1
+          and c.user_id = $2
+          and not exists (
+            select 1 from bnet_owned_characters oc where oc.character_id = c.id and oc.active
+          )
         "#,
     )
     .bind(guild_id)

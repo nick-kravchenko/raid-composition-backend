@@ -92,13 +92,10 @@ Optional Battle.net variables:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `BNET_GAME_VERSION` | `classic` | Battle.net profile namespace flavor: `retail`, `classic1x`, or classic anniversary-style default. |
-
-Optional seed variables:
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `RUN_DB_SEEDS` | `false` | Runs embedded SQL seed files from `seeds/` after migrations during API startup. |
+| `BNET_REDIRECT_URL` | `http://localhost:4200/auth/battlenet/callback` | OAuth callback. Must match a redirect URL registered on the Battle.net client exactly; set it outside local development. |
+| `BNET_SYNC_INTERVAL_SECONDS` | `21600` | Interval between successful account and roster refreshes. |
+| `BNET_SYNC_POLL_SECONDS` | `15` | How often an idle worker looks for due refreshes. |
+| `BNET_SYNC_CONCURRENCY` | `2` | Refresh workers per API process (1-16). |
 
 Optional logging variables:
 
@@ -172,19 +169,18 @@ The API connects to PostgreSQL, runs embedded SQLx migrations, creates the Redis
 
 GeoIP lookup is best-effort. To enable it locally, download a MaxMind GeoLite2 City database and set `GEOIP_DATABASE_PATH` to the `.mmdb` file path visible to the API process. If the file is missing, GeoIP is disabled and location fields remain `null`.
 
-## Database Seeds
+## Battle.net Imports
 
-Seed SQL files live in `seeds/` next to `migrations/` and are embedded into the API binary. Set `RUN_DB_SEEDS=true` to run unapplied seed files after migrations during API startup:
+A new installation needs configuration and migrations only; there are no seeds. Users sign in with Discord, connect Battle.net (`openid wow.profile` scope) and import a guild they lead.
 
-```env
-RUN_DB_SEEDS=true
-```
-
-Applied seeds are tracked in the `seed_history` table by name and checksum, so repeated container starts do not reapply unchanged seeds. If a seed file changes after it was applied, startup fails instead of silently applying drifted data.
-
-The current character roster seed targets existing guild `a1f1bcf2-47c2-4d57-bf9e-24edd3a6dcae`. It embeds the roster data directly in SQL, skips players with empty Discord IDs, skips characters missing a Battle.net race, creates or reuses users by Discord ID, creates or restores guild memberships as `raider`, and upserts core character rows only. It does not write Battle.net or Warcraft Logs snapshot tables.
-
-Seed rollback SQL is provided for manual use as `*.down.sql`. Startup only applies `*.up.sql` seeds.
+- Supported: EU TBC Anniversary (`classicann`) and WoW Forever (`forever`).
+- Importing requires a fresh Battle.net confirmation that the user owns a character at in-game guild rank 0 or 1.
+- Importing attaches the importer's own site guild when they are its manually assigned admin and name, realm and faction match, so its roster and compositions stay in place. For WoW Forever, which has no realms, the site guild must already have Forever characters or compositions. Several matches are rejected as ambiguous. Otherwise a new site guild is created and matching characters move to it; compositions in their previous site guild then lose them.
+- Complete rosters set site roles: ranks 0 and 1 become `admin`, others `raider`. Roles granted on the site are stored separately and never overwritten. Incomplete or failed refreshes change no access. Once a Battle.net login expires it can no longer raise access, only keep or lower it, until the user reconnects.
+- Refreshes are PostgreSQL-backed jobs with expiring leases, so several API processes can run and restarts resume due work. Failures back off from 30 seconds to one hour and honor `Retry-After`.
+- `reconnect_required` stops account refreshes until the user connects again. `partial` means some records were skipped.
+- Skipped records conflict with existing data: duplicate legacy characters, or a character bound to another user. They are never merged or reassigned automatically. Guild leaders can release a wrong manual binding from the roster, and admins an owner whose Battle.net login has expired; resolve duplicates in the database. Then retry.
+- Rolling back the migrations is refused while imported characters still have an unset spec or role.
 
 ## Running With Docker Compose
 
@@ -272,7 +268,15 @@ Base path: `/api/v1`
 | `POST` | `/auth/logout-all-other-sessions` | Revokes all active sessions except the current session. |
 | `DELETE` | `/auth/sessions/{session_id}` | Revokes another active session owned by the current user. |
 | `GET` | `/auth/csrf` | Refreshes the readable CSRF cookie for the current session. |
-| `POST` | `/guilds` | Creates an app-local guild and assigns the current user as guild admin. |
+| `GET` | `/auth/battlenet` | Returns Battle.net connection and per-game import status. |
+| `POST` | `/auth/battlenet/url` | Starts Battle.net linking. Requires CSRF. |
+| `POST` | `/auth/battlenet/callback` | Completes linking and queues character imports. Requires CSRF. |
+| `POST` | `/auth/battlenet/sync` | Queues a character refresh. Requires CSRF. |
+| `GET` | `/guilds/discovery` | Lists guilds found through the user's verified characters. |
+| `POST` | `/guilds/discovery/sync` | Queues a discovery refresh. Requires CSRF. |
+| `POST` | `/guilds/import` | Imports a discovered guild and its full roster. Requires CSRF and in-game rank 0 or 1. |
+| `GET` | `/guilds/{guild_id}/sync` | Returns roster refresh status. Requires roster access. |
+| `POST` | `/guilds/{guild_id}/sync` | Queues a roster refresh. Requires CSRF and guild management. |
 | `GET` | `/guilds` | Lists active guilds where the current user has membership. |
 | `GET` | `/guilds/{guild_id}` | Returns an active guild where the current user has membership. |
 | `PATCH` | `/guilds/{guild_id}` | Updates a guild. Requires guild admin membership. |
@@ -281,13 +285,16 @@ Base path: `/api/v1`
 | `POST` | `/guild-invites/{invite_code}/accept` | Accepts an invite and adds the current user as an applicant. |
 | `GET` | `/guilds/{guild_id}/members` | Lists members for a guild where the current user has membership. |
 | `PATCH` | `/guilds/{guild_id}/members/{user_id}` | Promotes an applicant to raider or officer. Requires guild admin membership. |
+| `PUT` | `/characters/{character_id}` | Updates `spec`, `role`, `rank` and, while unowned, `player_name`. Identity fields are ignored. |
+| `DELETE` | `/characters/{character_id}/owner` | Releases an owner that Battle.net does not currently confirm. Requires CSRF and guild management; guild admin if the owner was verified earlier. |
+| `DELETE` | `/characters/{character_id}` | Deletes a legacy character. Returns `409` for imported ones. |
 | `POST` | `/characters/{character_id}/warcraftlogs/refresh` | Refreshes the authenticated user's Warcraft Logs snapshot for a character. Requires CSRF. |
 | `POST` | `/characters/{character_id}/battlenet/refresh` | Refreshes the authenticated user's Battle.net snapshot for a character. Requires CSRF. |
 | `GET` | `/health` | Checks application liveness. |
 | `GET` | `/health/postgres` | Checks PostgreSQL connectivity with `SELECT 1`. |
 | `GET` | `/health/redis` | Checks Redis connectivity with an authenticated `PING`. |
 
-Guild create and update payloads use `name`, `realm`, `region`, `faction`, and `game_version`. Supported `game_version` values are `classic1x`, `classic`, and `classicann`.
+Guild update payloads use `name`, `realm`, `region`, and `faction`. Guilds and characters cannot be created manually: `POST /guilds`, `POST /guilds/{guild_id}/characters`, its `lookup`, and `PUT /characters/{character_id}/owner` were removed in favor of `POST /guilds/import`.
 
 Single-guild responses include the guild's active invite URL only when the requesting member is an `admin` or `officer`:
 
@@ -299,7 +306,6 @@ Single-guild responses include the guild's active invite URL only when the reque
     "realm": "Draenor",
     "region": "eu",
     "faction": "horde",
-    "game_version": "classic",
     "invite_url": "http://localhost:4200/guild-invites/invite-code",
     "membership_role": "admin"
   }

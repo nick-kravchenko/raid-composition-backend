@@ -26,6 +26,8 @@ struct CharacterRow {
     owner_discord_id: Option<String>,
     owner_display_name: Option<String>,
     can_manage: bool,
+    provider_managed: bool,
+    can_release_owner: bool,
     name: String,
     region: String,
     server: Option<String>,
@@ -34,6 +36,8 @@ struct CharacterRow {
     spec: String,
     role: String,
     rank: String,
+    guild_rank: Option<i32>,
+    guild_rank_name: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
@@ -84,6 +88,7 @@ pub(crate) struct RefreshableCharacter {
     pub name: String,
     pub region: String,
     pub server: String,
+    pub game_version: String,
 }
 
 pub async fn list_guild_characters_response(
@@ -183,13 +188,30 @@ pub(crate) async fn load_refreshable_character(
     user_id: Uuid,
     character_id: Uuid,
 ) -> Result<RefreshableCharacter, ApiError> {
+    load_provider_character(pool, user_id, character_id, false).await
+}
+
+pub(crate) async fn load_battlenet_refreshable_character(
+    pool: &PgPool,
+    user_id: Uuid,
+    character_id: Uuid,
+) -> Result<RefreshableCharacter, ApiError> {
+    load_provider_character(pool, user_id, character_id, true).await
+}
+
+async fn load_provider_character(
+    pool: &PgPool,
+    user_id: Uuid,
+    character_id: Uuid,
+    allow_forever: bool,
+) -> Result<RefreshableCharacter, ApiError> {
     sqlx::query_as::<_, RefreshableCharacter>(
         r#"
-        select c.id, c.name, c.region, c.server
+        select c.id, case when c.game_version='forever' then coalesce((select bi.slug from bnet_character_identities bi where bi.character_id=c.id), replace(lower(c.name), ' ', '-')) else c.name end as name, c.region, coalesce(c.server, '') as server, c.game_version
         from characters c
         where c.id = $1
-          and c.game_version = 'classicann'
-          and c.server is not null
+          and (c.game_version = 'classicann' or ($3 and c.game_version = 'forever'))
+          and (c.game_version = 'forever' or c.server is not null)
           and c.deleted_at is null
           and (
             c.user_id = $2
@@ -208,6 +230,7 @@ pub(crate) async fn load_refreshable_character(
     )
     .bind(character_id)
     .bind(user_id)
+    .bind(allow_forever)
     .fetch_optional(pool)
     .await?
     .ok_or_else(character_not_found)
@@ -235,6 +258,31 @@ fn select_character_columns() -> &'static str {
                   and manager_guild.deleted_at is null
             )
         ) as can_manage,
+        exists(select 1 from bnet_character_identities bi where bi.character_id=c.id) as provider_managed,
+        (
+            c.user_id is not null
+            and exists (
+                select 1
+                from guild_memberships leader
+                join guilds leader_guild on leader_guild.id = leader.guild_id
+                where leader.guild_id = c.guild_id
+                  and leader.user_id = $2
+                  and leader.role in ('admin', 'officer')
+                  and leader.deleted_at is null
+                  and leader_guild.deleted_at is null
+                  and not exists (
+                    select 1
+                    from bnet_owned_characters oc
+                    join bnet_connections bc on bc.id = oc.connection_id
+                    where oc.character_id = c.id
+                      and oc.active
+                      and (
+                        leader.role <> 'admin'
+                        or (not bc.reconnect_required and bc.token_expires_at > clock_timestamp())
+                      )
+                  )
+            )
+        ) as can_release_owner,
         c.name,
         c.region,
         c.server,
@@ -243,6 +291,8 @@ fn select_character_columns() -> &'static str {
         c.spec,
         c.role,
         c.rank,
+        (select rm.guild_rank from bnet_roster_members rm where rm.character_id = c.id and rm.active limit 1) as guild_rank,
+        (select rm.guild_rank_name from bnet_roster_members rm where rm.character_id = c.id and rm.active limit 1) as guild_rank_name,
         c.created_at,
         c.updated_at,
         c.deleted_at,
@@ -296,6 +346,8 @@ fn character_row_to_dto(row: CharacterRow) -> Result<CharacterDto, ApiError> {
         player_name: row.player_name,
         owner,
         can_manage: row.can_manage,
+        provider_managed: row.provider_managed,
+        can_release_owner: row.can_release_owner,
         name: row.name,
         region: row.region,
         server: row.server,
@@ -304,6 +356,8 @@ fn character_row_to_dto(row: CharacterRow) -> Result<CharacterDto, ApiError> {
         spec: row.spec,
         role: parse_role(&row.role)?,
         rank: parse_rank(&row.rank)?,
+        guild_rank: row.guild_rank,
+        guild_rank_name: row.guild_rank_name,
         battlenet,
         warcraftlogs,
         created_at: row.created_at,

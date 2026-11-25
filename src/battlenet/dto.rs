@@ -22,3 +22,35 @@ pub struct BattleNetCharacterSummary {
     pub main_raw_url: Option<String>,
     pub raw: Value,
 }
+
+/// User grant returned only to backend code; deliberately has no Debug/Serialize implementation.
+#[derive(serde::Deserialize)]
+pub struct BattleNetOAuthTokens {
+    pub access_token: String,
+    pub expires_in: i64,
+    #[serde(default)]
+    pub scope: String,
+    pub refresh_token: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct BattleNetIdentity {
+    pub sub: String,
+    pub battletag: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportGame {
+    ClassicAnn,
+    Forever,
+}
+
+impl ImportGame {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassicAnn => "classicann",
+            Self::Forever => "forever",
+        }
+    }
+}

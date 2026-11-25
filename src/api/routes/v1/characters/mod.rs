@@ -3,10 +3,7 @@ use uuid::Uuid;
 
 use crate::{
     battlenet,
-    characters::{
-        self,
-        manage::{BindCharacterRequestDto, UpdateCharacterRequestDto},
-    },
+    characters::{self, manage::UpdateCharacterRequestDto},
     state::AppState,
     warcraftlogs,
 };
@@ -16,7 +13,7 @@ pub fn scope() -> Scope {
         .route("/{character_id}", web::get().to(get))
         .route("/{character_id}", web::put().to(update))
         .route("/{character_id}", web::delete().to(delete))
-        .route("/{character_id}/owner", web::put().to(bind_owner))
+        .route("/{character_id}/owner", web::delete().to(release_owner))
         .route(
             "/{character_id}/warcraftlogs/refresh",
             web::post().to(refresh_warcraftlogs),
@@ -61,19 +58,12 @@ async fn delete(
     )
 }
 
-async fn bind_owner(
+async fn release_owner(
     state: web::Data<AppState>,
     req: HttpRequest,
     character_id: web::Path<Uuid>,
-    payload: web::Json<BindCharacterRequestDto>,
 ) -> actix_web::Result<HttpResponse> {
-    Ok(characters::manage::bind_character_response(
-        state,
-        req,
-        character_id.into_inner(),
-        payload.into_inner(),
-    )
-    .await?)
+    Ok(characters::manage::release_owner_response(state, req, character_id.into_inner()).await?)
 }
 
 async fn refresh_warcraftlogs(

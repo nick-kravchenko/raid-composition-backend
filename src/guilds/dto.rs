@@ -52,14 +52,6 @@ impl FromStr for GuildRole {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CreateGuildRequestDto {
-    pub name: String,
-    pub realm: String,
-    pub region: String,
-    pub faction: String,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct UpdateGuildRequestDto {
     pub name: Option<String>,
     pub realm: Option<String>,

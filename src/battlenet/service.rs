@@ -13,7 +13,7 @@ use crate::{
         dto::BattleNetCharacterSummary,
         normalize::normalize_character,
     },
-    characters::service::load_refreshable_character,
+    characters::service::load_battlenet_refreshable_character,
     state::AppState,
 };
 
@@ -109,7 +109,8 @@ async fn refresh_character_snapshot(
     user_id: Uuid,
     character_id: Uuid,
 ) -> Result<SnapshotRow, ApiError> {
-    let character = load_refreshable_character(&state.db_pool, user_id, character_id).await?;
+    let character =
+        load_battlenet_refreshable_character(&state.db_pool, user_id, character_id).await?;
     let client = BattleNetClient::new(&state.http_client, &state.config.battlenet);
     let realm_slug = character.server.trim().to_ascii_lowercase();
     let region = character.region.trim().to_ascii_lowercase();
@@ -119,7 +120,13 @@ async fn refresh_character_snapshot(
         .map_err(battlenet_bad_gateway)?;
 
     let Some(profile) = client
-        .character(&token, &region, &realm_slug, &character.name)
+        .character_for_game(
+            &token,
+            &region,
+            &character.game_version,
+            &realm_slug,
+            &character.name,
+        )
         .await
         .map_err(battlenet_bad_gateway)?
     else {
@@ -134,7 +141,13 @@ async fn refresh_character_snapshot(
     };
 
     let media = client
-        .character_media(&token, &region, &realm_slug, &character.name)
+        .character_media_for_game(
+            &token,
+            &region,
+            &character.game_version,
+            &realm_slug,
+            &character.name,
+        )
         .await
         .map_err(battlenet_bad_gateway)?;
     let summary = normalize_character(&profile, media.as_ref(), &realm_slug, &region);
@@ -307,5 +320,20 @@ fn snapshot_row_to_dto(row: SnapshotRow) -> BattleNetSnapshotDto {
 
 pub(crate) fn battlenet_bad_gateway(error: BattleNetError) -> ApiError {
     eprintln!("battle.net error: {error}");
-    ApiError::bad_gateway("battlenet.upstream_failed", "Battle.net request failed.")
+    if let BattleNetError::RateLimited {
+        retry_after_seconds,
+    } = error
+    {
+        let mut result = ApiError::new(
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+            "battlenet.rate_limited",
+            "Battle.net rate limit reached; synchronization will retry.",
+        );
+        result
+            .details
+            .insert("retry_after_seconds".into(), json!(retry_after_seconds));
+        result
+    } else {
+        ApiError::bad_gateway("battlenet.upstream_failed", "Battle.net request failed.")
+    }
 }

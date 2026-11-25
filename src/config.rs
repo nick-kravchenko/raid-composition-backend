@@ -15,7 +15,6 @@ pub struct Config {
     pub geoip: GeoIpConfig,
     pub warcraftlogs: WarcraftLogsConfig,
     pub battlenet: BattleNetConfig,
-    pub seeds: SeedConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -86,12 +85,10 @@ pub struct WarcraftLogsConfig {
 pub struct BattleNetConfig {
     pub client_id: String,
     pub client_secret: String,
-    pub game_version: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct SeedConfig {
-    pub run_db_seeds: bool,
+    pub redirect_url: String,
+    pub sync_interval_seconds: u64,
+    pub sync_poll_seconds: u64,
+    pub sync_concurrency: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,10 +202,18 @@ impl Config {
             battlenet: BattleNetConfig {
                 client_id: required_string(&get, "BNET_CLIENT_ID")?,
                 client_secret: required_string(&get, "BNET_CLIENT_SECRET")?,
-                game_version: optional_string(&get, "BNET_GAME_VERSION", "classic")?,
-            },
-            seeds: SeedConfig {
-                run_db_seeds: optional_bool(&get, "RUN_DB_SEEDS", false)?,
+                redirect_url: optional_url(
+                    &get,
+                    "BNET_REDIRECT_URL",
+                    &format!(
+                        "{}/auth/battlenet/callback",
+                        required_url(&get, "FRONTEND_BASE_URL")?.trim_end_matches('/')
+                    ),
+                )?,
+                sync_interval_seconds: optional_u64(&get, "BNET_SYNC_INTERVAL_SECONDS", 21600)?
+                    .max(60),
+                sync_poll_seconds: optional_u64(&get, "BNET_SYNC_POLL_SECONDS", 15)?.max(1),
+                sync_concurrency: optional_u64(&get, "BNET_SYNC_CONCURRENCY", 2)?.clamp(1, 16),
             },
         })
     }
@@ -567,18 +572,7 @@ mod tests {
         assert_eq!(config.warcraftlogs.api_delay_ms, 300);
         assert_eq!(config.battlenet.client_id, "bnet-client");
         assert_eq!(config.battlenet.client_secret, "bnet-secret");
-        assert_eq!(config.battlenet.game_version, "classic");
-        assert!(!config.seeds.run_db_seeds);
-    }
-
-    #[test]
-    fn loads_optional_seed_values() {
-        let mut env = valid_env();
-        env.insert("RUN_DB_SEEDS", "true".to_string());
-
-        let config = config_from(&env).expect("config should load");
-
-        assert!(config.seeds.run_db_seeds);
+        assert_eq!(config.battlenet.sync_interval_seconds, 21600);
     }
 
     #[test]
@@ -597,11 +591,11 @@ mod tests {
     #[test]
     fn loads_optional_battlenet_values() {
         let mut env = valid_env();
-        env.insert("BNET_GAME_VERSION", "classic1x".to_string());
+        env.insert("BNET_SYNC_INTERVAL_SECONDS", "600".to_string());
 
         let config = config_from(&env).expect("config should load");
 
-        assert_eq!(config.battlenet.game_version, "classic1x");
+        assert_eq!(config.battlenet.sync_interval_seconds, 600);
     }
 
     #[test]

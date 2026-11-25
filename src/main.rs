@@ -76,8 +76,6 @@ async fn main() -> std::io::Result<()> {
         "Battle.net Client Secret: {}",
         mask_secret(&config.battlenet.client_secret)
     );
-    println!("Battle.net Game Version: {}", config.battlenet.game_version);
-    println!("Run DB Seeds: {}", config.seeds.run_db_seeds);
 
     let app_port: u16 = config.app.port;
     println!("Starting server on port: {}", app_port);
@@ -95,17 +93,6 @@ async fn main() -> std::io::Result<()> {
         std::io::Error::other(format!("Failed to run database migrations: {error}"))
     })?;
     println!("Database migrations completed.");
-
-    if config.seeds.run_db_seeds {
-        println!("Running database seeds...");
-        db::run_seeds(&db_pool).await.map_err(|error| {
-            eprintln!("Failed to run database seeds: {error}");
-            std::io::Error::other(format!("Failed to run database seeds: {error}"))
-        })?;
-        println!("Database seeds completed.");
-    } else {
-        println!("Database seeds skipped.");
-    }
 
     println!("Creating Redis client...");
     let redis_client = redis::Client::open(config.redis.url()).map_err(|error| {
@@ -129,6 +116,8 @@ async fn main() -> std::io::Result<()> {
         geoip,
     });
 
+    let _battlenet_workers = battlenet::worker::start(state.clone());
+
     HttpServer::new(move || {
         let cors = Cors::default()
             .allowed_origin(&state.config.frontend.base_url)
@@ -143,7 +132,8 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .app_data(state.clone())
             .app_data(web::JsonConfig::default().error_handler(json_error_handler))
-            .wrap(Logger::default())
+            // No Referer: on OAuth callback pages it carries the authorization code and state.
+            .wrap(Logger::new(r#"%a "%r" %s %b "%{User-Agent}i" %T"#))
             .wrap(cors)
             .service(routes::api_v1())
     })
@@ -423,6 +413,342 @@ mod deploy_smoke_tests {
         character_id
     }
 
+    /// A roster character as an import or a legacy record leaves it, optionally owned or labelled.
+    async fn insert_roster_character(
+        state: &AppState,
+        guild_id: Uuid,
+        version: &str,
+        user_id: Option<Uuid>,
+        player_name: Option<&str>,
+    ) -> Uuid {
+        sqlx::query_scalar(
+            r#"
+            insert into characters (
+                guild_id, game_version, user_id, player_name,
+                name, region, server, class, race, spec, role, rank
+            )
+            values ($1, $2, $3, $4, $5, 'eu', case when $2 = 'classicann' then 'smoke' end,
+                'warrior', 'Orc', 'Fury', 'melee', 'main')
+            returning id
+            "#,
+        )
+        .bind(guild_id)
+        .bind(version)
+        .bind(user_id)
+        .bind(player_name)
+        .bind(Uuid::new_v4().to_string())
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("roster character should insert")
+    }
+
+    async fn insert_identity(state: &AppState, character_id: Uuid) {
+        sqlx::query(
+            r#"
+            insert into bnet_character_identities (character_id, region, game_version, provider_id, slug)
+            select id, 'eu', game_version, $2, 'smoke' from characters where id = $1
+            "#,
+        )
+        .bind(character_id)
+        .bind(i64::from(Uuid::new_v4().as_fields().0) + 1)
+        .execute(&state.db_pool)
+        .await
+        .expect("identity should insert");
+    }
+
+    async fn insert_connection(state: &AppState, user_id: Uuid) -> Uuid {
+        sqlx::query_scalar(
+            r#"
+            insert into bnet_connections (
+                user_id, provider_subject, encrypted_access_token, token_expires_at
+            )
+            values ($1, $2, 'unused', now() + interval '1 day')
+            returning id
+            "#,
+        )
+        .bind(user_id)
+        .bind(Uuid::new_v4().to_string())
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("connection should insert")
+    }
+
+    async fn insert_owned(state: &AppState, connection_id: Uuid, character_id: Uuid) {
+        sqlx::query(
+            r#"
+            insert into bnet_owned_characters (connection_id, character_id, connection_generation)
+            select id, $2, generation from bnet_connections where id = $1
+            "#,
+        )
+        .bind(connection_id)
+        .bind(character_id)
+        .execute(&state.db_pool)
+        .await
+        .expect("ownership should insert");
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_manual_population_is_retired() {
+        use serde_json::json;
+
+        let state = migrated_state().await;
+        let admin = insert_user_with_session(&state).await;
+        let guild_id: Uuid = sqlx::query_scalar(
+            "insert into guilds (name, realm, region, faction) values ('Smoke', 'smoke', 'eu', 'horde') returning id",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, guild_id, admin.id, "admin").await;
+        let character = insert_roster_character(&state, guild_id, "forever", None, None).await;
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        for (method, uri) in [
+            ("POST", "/api/v1/guilds".to_string()),
+            ("POST", format!("/api/v1/guilds/{guild_id}/characters")),
+            (
+                "GET",
+                format!("/api/v1/guilds/{guild_id}/characters/lookup?name=a&server=b&region=eu"),
+            ),
+            ("PUT", format!("/api/v1/characters/{character}/owner")),
+        ] {
+            let request = test::TestRequest::default()
+                .method(method.parse().expect("method"))
+                .uri(&uri)
+                .cookie(admin.cookie.clone())
+                .insert_header(("X-CSRF-Token", admin.csrf.clone()))
+                .set_json(json!({
+                    "name": "Manual", "realm": "smoke", "region": "eu", "faction": "horde",
+                    "user_id": admin.id,
+                }))
+                .to_request();
+            assert_eq!(
+                test::call_service(&app, request).await.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {uri}"
+            );
+        }
+        let owner: Option<Uuid> =
+            sqlx::query_scalar("select user_id from characters where id = $1")
+                .bind(character)
+                .fetch_one(&state.db_pool)
+                .await
+                .expect("character should exist");
+        assert_eq!(owner, None);
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_battlenet_link_state_is_single_use_and_session_bound() {
+        use serde_json::{Value, json};
+
+        let state = migrated_state().await;
+        let user = insert_user_with_session(&state).await;
+        let other = insert_user_with_session(&state).await;
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+
+        let anonymous = test::TestRequest::post()
+            .uri("/api/v1/auth/battlenet/url")
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, anonymous).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let without_csrf = test::TestRequest::post()
+            .uri("/api/v1/auth/battlenet/url")
+            .cookie(user.cookie.clone())
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, without_csrf).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let initiate = async || {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/api/v1/auth/battlenet/url")
+                    .cookie(user.cookie.clone())
+                    .insert_header(("X-CSRF-Token", user.csrf.clone()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response
+                .response()
+                .cookies()
+                .find(|cookie| cookie.name() == "bnet_oauth_state")
+                .expect("state cookie")
+                .value()
+                .to_string()
+        };
+        // Cancellation consumes the state, so every case below stops before any provider request.
+        let cancel = async |as_user: &TestUser, cookie: &str, value: &str| {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/api/v1/auth/battlenet/callback")
+                    .cookie(as_user.cookie.clone())
+                    .cookie(Cookie::new("bnet_oauth_state", cookie.to_string()))
+                    .insert_header(("X-CSRF-Token", as_user.csrf.clone()))
+                    .set_json(json!({ "state": value, "error": "access_denied" }))
+                    .to_request(),
+            )
+            .await;
+            let body: Value = test::read_body_json(response).await;
+            body["error"]["code"].as_str().expect("code").to_string()
+        };
+
+        let first = initiate().await;
+        assert_eq!(
+            cancel(&other, &first, &first).await,
+            "battlenet.invalid_oauth_state",
+            "another session cannot consume the state"
+        );
+        assert_eq!(
+            cancel(&user, "another-browser", &first).await,
+            "battlenet.invalid_oauth_state"
+        );
+        assert_eq!(
+            cancel(&user, &first, &first).await,
+            "battlenet.authorization_cancelled"
+        );
+        assert_eq!(
+            cancel(&user, &first, &first).await,
+            "battlenet.invalid_oauth_state",
+            "replay is rejected"
+        );
+
+        let expired = initiate().await;
+        sqlx::query("update bnet_oauth_states set expires_at = now() - interval '1 second' where user_id = $1")
+            .bind(user.id)
+            .execute(&state.db_pool)
+            .await
+            .expect("state should expire");
+        assert_eq!(
+            cancel(&user, &expired, &expired).await,
+            "battlenet.invalid_oauth_state"
+        );
+        let linked: bool = sqlx::query_scalar(
+            "select exists (select 1 from bnet_connections where user_id = any($1))",
+        )
+        .bind(vec![user.id, other.id])
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("connections should query");
+        assert!(!linked);
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_guild_discovery_is_private_and_rank_gated() {
+        use serde_json::{Value, json};
+
+        let state = migrated_state().await;
+        let user = insert_user_with_session(&state).await;
+        let other = insert_user_with_session(&state).await;
+        let home: Uuid = sqlx::query_scalar(
+            "insert into guilds (name, realm, region, faction) values ('Home', 'smoke', 'eu', 'horde') returning id",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        let connection = insert_connection(&state, user.id).await;
+        let mut suggestions = Vec::new();
+        for rank in [Some(0), Some(1), Some(2), None] {
+            let character =
+                insert_roster_character(&state, home, "forever", Some(user.id), None).await;
+            insert_identity(&state, character).await;
+            insert_owned(&state, connection, character).await;
+            let provider_guild = i64::from(Uuid::new_v4().as_fields().0) + 1;
+            let discovery: Uuid = sqlx::query_scalar(
+                r#"
+                insert into bnet_discoveries (
+                    connection_id, character_id, game_version, provider_guild_id,
+                    guild_slug, guild_name, guild_rank
+                )
+                values ($1, $2, 'forever', $3, 'smoke', 'Smoke', $4)
+                returning id
+                "#,
+            )
+            .bind(connection)
+            .bind(character)
+            .bind(provider_guild)
+            .bind(rank)
+            .fetch_one(&state.db_pool)
+            .await
+            .expect("discovery should insert");
+            suggestions.push((discovery, provider_guild, matches!(rank, Some(0 | 1))));
+        }
+        // The first suggestion is already imported, the second belongs to a deleted site guild.
+        for (index, deleted) in [(0, false), (1, true)] {
+            let guild: Uuid = sqlx::query_scalar(
+                "insert into guilds (name, realm, region, faction, deleted_at) values ('Imported', 'smoke', 'eu', 'horde', case when $1 then now() end) returning id",
+            )
+            .bind(deleted)
+            .fetch_one(&state.db_pool)
+            .await
+            .expect("guild should insert");
+            sqlx::query("insert into bnet_guilds (guild_id, region, game_version, provider_id, slug, name) values ($1, 'eu', 'forever', $2, 'smoke', 'Smoke')")
+                .bind(guild)
+                .bind(suggestions[index].1)
+                .execute(&state.db_pool)
+                .await
+                .expect("association should insert");
+        }
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        let discovery = async |as_user: &TestUser| -> Value {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri("/api/v1/guilds/discovery")
+                    .cookie(as_user.cookie.clone())
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            test::read_body_json(response).await
+        };
+        let mine = discovery(&user).await;
+        let listed = mine["suggestions"].as_array().expect("suggestions");
+        assert_eq!(listed.len(), suggestions.len());
+        for (index, (id, _, eligible)) in suggestions.iter().enumerate() {
+            let row = listed
+                .iter()
+                .find(|row| row["id"] == id.to_string())
+                .expect("suggestion");
+            assert_eq!(row["eligible"], *eligible, "suggestion {index}");
+            assert_eq!(
+                row["existing_guild_id"].is_null(),
+                index != 0,
+                "a deleted site guild is offered for import again"
+            );
+        }
+        assert!(!mine.to_string().contains("unused"), "credentials leaked");
+
+        let theirs = discovery(&other).await;
+        assert_eq!(theirs["connection"]["connected"], false);
+        assert_eq!(theirs["suggestions"].as_array().expect("list").len(), 0);
+        for id in [suggestions[0].0, Uuid::new_v4()] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/api/v1/guilds/import")
+                    .cookie(other.cookie.clone())
+                    .insert_header(("X-CSRF-Token", other.csrf.clone()))
+                    .set_json(json!({ "discovery_id": id }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
     #[actix_web::test]
     #[ignore = "requires Postgres and Redis; runs in CI"]
     async fn deploy_smoke_applicants_cannot_read_the_roster() {
@@ -507,7 +833,7 @@ mod deploy_smoke_tests {
 
     #[actix_web::test]
     #[ignore = "requires Postgres and Redis; runs in CI"]
-    async fn deploy_smoke_roster_binding_and_compositions_work_end_to_end() {
+    async fn deploy_smoke_roster_preferences_and_compositions_work_end_to_end() {
         use serde_json::{Value, json};
 
         let state = migrated_state().await;
@@ -542,189 +868,150 @@ mod deploy_smoke_tests {
             let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
             (status, json)
         };
-        let character = |version: &str, name: &str, server: Value, player: Value| {
-            json!({
-                "game_version": version, "name": name, "region": "eu", "server": server,
-                "class": "warrior", "race": "Orc", "spec": "Fury", "role": "melee", "rank": "main",
-                "player_name": player,
-            })
-        };
-        let characters_uri = format!("/api/v1/guilds/{guild_id}/characters");
+        let label = Some("Lazykit");
+        let main_id = insert_roster_character(&state, guild_id, "classicann", None, label).await;
+        let alt_id = insert_roster_character(&state, guild_id, "classicann", None, label).await;
+        let forever_id = insert_roster_character(&state, guild_id, "forever", None, None).await;
+        let raider_character =
+            insert_roster_character(&state, guild_id, "classicann", Some(raider.id), None).await;
 
-        // An admin adds characters nobody owns yet, in both game versions.
-        let (status, unbound_main) = send(
-            &admin,
-            "POST",
-            characters_uri.clone(),
-            Some(character(
-                "classicann",
-                "Unboundmain",
-                json!("smoke"),
-                json!("Lazykit"),
-            )),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{unbound_main}");
-        assert!(unbound_main["character"]["user_id"].is_null());
-        assert_eq!(unbound_main["character"]["player_name"], "Lazykit");
-        let main_id = unbound_main["character"]["id"]
-            .as_str()
-            .expect("id")
-            .to_string();
-
-        let (status, unbound_alt) = send(
-            &admin,
-            "POST",
-            characters_uri.clone(),
-            Some(character(
-                "classicann",
-                "Unboundalt",
-                json!("smoke"),
-                json!("lazykit "),
-            )),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let alt_id = unbound_alt["character"]["id"]
-            .as_str()
-            .expect("id")
-            .to_string();
-
-        // The same name may exist in both versions, and Forever needs no server.
-        let (status, forever) = send(
-            &admin,
-            "POST",
-            characters_uri.clone(),
-            Some(character(
-                "forever",
-                "Unboundmain",
-                Value::Null,
-                Value::Null,
-            )),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{forever}");
-        let forever_id = forever["character"]["id"].as_str().expect("id").to_string();
-
-        let (status, _) = send(
-            &admin,
-            "POST",
-            characters_uri.clone(),
-            Some(character(
-                "classicann",
-                "unboundMAIN",
-                json!("smoke"),
-                Value::Null,
-            )),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::CONFLICT,
-            "duplicates are rejected per version"
-        );
-        let (status, _) = send(
-            &admin,
-            "POST",
-            characters_uri.clone(),
-            Some(character(
-                "classicann",
-                "Noserver",
-                Value::Null,
-                Value::Null,
-            )),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "TBC characters need a server"
-        );
-
-        // Raiders add only their own; outsiders and applicants nothing.
-        let (status, own) = send(
-            &raider,
-            "POST",
-            characters_uri.clone(),
-            Some(character(
-                "classicann",
-                "Raidermain",
-                json!("smoke"),
-                json!("Ignored"),
-            )),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(own["character"]["user_id"], raider.id.to_string());
-        assert!(own["character"]["player_name"].is_null());
-        let raider_character = own["character"]["id"].as_str().expect("id").to_string();
-
-        let mut for_someone_else = character("classicann", "Sneaky", json!("smoke"), Value::Null);
-        for_someone_else["user_id"] = json!(admin.id);
-        let (status, _) = send(
-            &raider,
-            "POST",
-            characters_uri.clone(),
-            Some(for_someone_else),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        for (user, expected) in [
-            (&applicant, StatusCode::FORBIDDEN),
-            (&outsider, StatusCode::NOT_FOUND),
-        ] {
-            let (status, _) = send(
-                user,
-                "POST",
-                characters_uri.clone(),
-                Some(character("classicann", "Nope", json!("smoke"), Value::Null)),
-            )
-            .await;
-            assert_eq!(status, expected);
-        }
-
-        // Raiders cannot touch characters they do not own, the admin can.
+        // Preferences: raiders edit only their own, leaders edit any, identity never changes.
         let main_uri = format!("/api/v1/characters/{main_id}");
-        let (status, _) = send(&raider, "DELETE", main_uri.clone(), None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let mut edited = character(
-            "classicann",
-            "Unboundmain",
-            json!("smoke"),
-            json!("Lazykit"),
-        );
-        edited["spec"] = json!("Arms");
-        let (status, body) = send(&admin, "PUT", main_uri.clone(), Some(edited)).await;
+        let (_, before) = send(&admin, "GET", main_uri.clone(), None).await;
+        let preferences = json!({
+            "name": "Someone Else", "region": "us", "server": "elsewhere", "class": "mage",
+            "race": "Gnome", "spec": "Arms", "role": "melee", "rank": "alt",
+            "player_name": "Lazykit", "user_id": raider.id,
+        });
+        for user in [&raider, &applicant, &outsider] {
+            let (status, _) = send(user, "PUT", main_uri.clone(), Some(preferences.clone())).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let (status, body) = send(&admin, "PUT", main_uri.clone(), Some(preferences.clone())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["character"]["spec"], "Arms");
+        assert_eq!(body["character"]["rank"], "alt");
+        for field in ["name", "region", "server", "class", "race", "user_id"] {
+            assert_eq!(
+                body["character"][field], before["character"][field],
+                "{field}"
+            );
+        }
+        let own_uri = format!("/api/v1/characters/{raider_character}");
+        let (status, _) = send(
+            &raider,
+            "PUT",
+            own_uri.clone(),
+            Some(json!({ "spec": "", "role": "unknown", "rank": "main" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unset preferences can be saved");
 
-        // Binding: only leaders, only guild members; the unbound label goes away.
-        let owner_uri = format!("{main_uri}/owner");
-        let bind = |user_id: Uuid| Some(json!({ "user_id": user_id }));
-        let (status, _) = send(&raider, "PUT", owner_uri.clone(), bind(raider.id)).await;
+        // Deleting: unmanaged records only, and never by someone who cannot manage them.
+        let spare = insert_roster_character(&state, guild_id, "classicann", None, None).await;
+        let spare_uri = format!("/api/v1/characters/{spare}");
+        let (status, _) = send(&raider, "DELETE", spare_uri.clone(), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = send(&admin, "PUT", owner_uri.clone(), bind(outsider.id)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, bound) = send(&admin, "PUT", owner_uri.clone(), bind(applicant.id)).await;
-        assert_eq!(status, StatusCode::OK, "{bound}");
-        assert_eq!(bound["character"]["user_id"], applicant.id.to_string());
-        assert!(bound["character"]["player_name"].is_null());
-        let (status, _) = send(&applicant, "GET", main_uri.clone(), None).await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "the new owner can see their character"
-        );
+        let (status, _) = send(&admin, "DELETE", spare_uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        insert_identity(&state, forever_id).await;
+        let (status, body) = send(
+            &admin,
+            "DELETE",
+            format!("/api/v1/characters/{forever_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "character.provider_managed");
 
-        // Rejecting an applicant keeps the character on the roster, unbound again.
+        // Releasing: leaders only, and only bindings Battle.net does not confirm.
+        let bound =
+            insert_roster_character(&state, guild_id, "classicann", Some(raider.id), None).await;
+        insert_identity(&state, bound).await;
+        let bound_uri = format!("/api/v1/characters/{bound}");
+        let owner_uri = format!("{bound_uri}/owner");
+        for (user, expected) in [
+            (&raider, StatusCode::FORBIDDEN),
+            (&applicant, StatusCode::NOT_FOUND),
+            (&outsider, StatusCode::NOT_FOUND),
+        ] {
+            let (status, _) = send(user, "DELETE", owner_uri.clone(), None).await;
+            assert_eq!(status, expected);
+        }
+        let (_, seen) = send(&raider, "GET", bound_uri.clone(), None).await;
+        assert_eq!(seen["character"]["can_release_owner"], false);
+        let raider_connection = insert_connection(&state, raider.id).await;
+        insert_owned(&state, raider_connection, bound).await;
+        let (_, seen) = send(&admin, "GET", bound_uri.clone(), None).await;
+        assert_eq!(seen["character"]["can_release_owner"], false);
+        let (status, body) = send(&admin, "DELETE", owner_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "character.ownership_verified");
+        // Once it can no longer be rechecked, admins may release it; officers may not.
+        sqlx::query("update bnet_connections set reconnect_required = true where id = $1")
+            .bind(raider_connection)
+            .execute(&state.db_pool)
+            .await
+            .expect("connection should expire");
+        let officer = insert_user_with_session(&state).await;
+        insert_membership(&state, guild_id, officer.id, "officer").await;
+        for (user, allowed) in [(&officer, false), (&admin, true)] {
+            let (_, seen) = send(user, "GET", bound_uri.clone(), None).await;
+            assert_eq!(seen["character"]["can_release_owner"], allowed);
+        }
+        let (status, body) = send(&officer, "DELETE", owner_uri.clone(), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "character.admin_required");
+        let (status, released) = send(&admin, "DELETE", owner_uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{released}");
+        assert!(released["character"]["user_id"].is_null());
+        assert_eq!(released["character"]["can_release_owner"], false);
+        let still_active: bool = sqlx::query_scalar(
+            "select exists (select 1 from bnet_owned_characters where character_id = $1 and active)",
+        )
+        .bind(bound)
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("ownership should query");
+        assert!(
+            !still_active,
+            "the next verified owner must be able to bind it"
+        );
+        // A binding no one ever verified can be released by an officer.
+        let manual_binding =
+            insert_roster_character(&state, guild_id, "classicann", Some(raider.id), None).await;
+        let (status, _) = send(
+            &officer,
+            "DELETE",
+            format!("/api/v1/characters/{manual_binding}/owner"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Rejecting an applicant releases manual bindings but keeps verified ownership.
+        let manual =
+            insert_roster_character(&state, guild_id, "classicann", Some(applicant.id), None).await;
+        let verified =
+            insert_roster_character(&state, guild_id, "classicann", Some(applicant.id), None).await;
+        insert_identity(&state, verified).await;
+        let connection = insert_connection(&state, applicant.id).await;
+        insert_owned(&state, connection, verified).await;
         let reject_uri = format!("/api/v1/guilds/{guild_id}/members/{}", applicant.id);
         let (status, _) = send(&raider, "DELETE", reject_uri.clone(), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = send(&admin, "DELETE", reject_uri.clone(), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, after_reject) = send(&admin, "GET", main_uri.clone(), None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(after_reject["character"]["user_id"].is_null());
+        for (character, owner) in [(manual, None), (verified, Some(applicant.id))] {
+            let stored: Option<Uuid> =
+                sqlx::query_scalar("select user_id from characters where id = $1")
+                    .bind(character)
+                    .fetch_one(&state.db_pool)
+                    .await
+                    .expect("character should exist");
+            assert_eq!(stored, owner);
+        }
         let (status, _) = send(
             &admin,
             "DELETE",
@@ -737,16 +1024,6 @@ mod deploy_smoke_tests {
             StatusCode::NOT_FOUND,
             "only applicants can be rejected"
         );
-
-        // Restore the label so the one-player-per-raid rule below applies to the pair.
-        let (status, _) = send(
-            &admin,
-            "PUT",
-            owner_uri.clone(),
-            Some(json!({ "user_id": null, "player_name": "Lazykit" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
 
         // Compositions: leaders edit, raiders read.
         let compositions_uri = format!("/api/v1/guilds/{guild_id}/compositions");
@@ -786,7 +1063,7 @@ mod deploy_smoke_tests {
             created["composition"]["id"].as_str().expect("id")
         );
 
-        let save = |first: &str, second: Value, revision: i64, raid_size: usize| {
+        let save = |first: &Uuid, second: Value, revision: i64, raid_size: usize| {
             let mut slots = vec![Value::Null; raid_size];
             slots[0] = json!(first);
             slots[1] = second;
@@ -1298,7 +1575,13 @@ mod battlenet_tests {
             .await
             .expect("Battle.net token");
         let profile = client
-            .character(&token, &region, &realm_slug, BNET_TEST_CHARACTER_NAME)
+            .character_for_game(
+                &token,
+                &region,
+                "classicann",
+                &realm_slug,
+                BNET_TEST_CHARACTER_NAME,
+            )
             .await
             .expect("Battle.net profile response")
             .expect("Battle.net profile should exist");

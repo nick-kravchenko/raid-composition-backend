@@ -8,6 +8,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CharacterRole {
+    Unknown,
     Tank,
     Heal,
     Melee,
@@ -19,6 +20,7 @@ impl FromStr for CharacterRole {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "unknown" => Ok(Self::Unknown),
             "tank" => Ok(Self::Tank),
             "heal" => Ok(Self::Heal),
             "melee" => Ok(Self::Melee),
@@ -62,11 +64,6 @@ impl GameVersion {
             Self::Forever => "forever",
         }
     }
-
-    /// Sources disagree on whether Forever has realms, so its server stays optional.
-    pub fn allows_missing_server(self) -> bool {
-        matches!(self, Self::Forever)
-    }
 }
 
 impl FromStr for GameVersion {
@@ -100,6 +97,9 @@ pub struct CharacterDto {
     pub player_name: Option<String>,
     pub owner: Option<CharacterOwnerDto>,
     pub can_manage: bool,
+    pub provider_managed: bool,
+    /// The viewer leads this guild and Battle.net does not currently confirm the owner.
+    pub can_release_owner: bool,
     pub name: String,
     pub region: String,
     pub server: Option<String>,
@@ -108,6 +108,8 @@ pub struct CharacterDto {
     pub spec: String,
     pub role: CharacterRole,
     pub rank: CharacterRank,
+    pub guild_rank: Option<i32>,
+    pub guild_rank_name: Option<String>,
     pub battlenet: Option<CharacterBattleNetSnapshotDto>,
     pub warcraftlogs: Option<CharacterWarcraftLogsSnapshotDto>,
     pub created_at: DateTime<Utc>,

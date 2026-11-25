@@ -2,34 +2,42 @@ use actix_web::{HttpRequest, HttpResponse, Scope, web};
 use uuid::Uuid;
 
 use crate::{
-    characters::{
-        self,
-        manage::{CharacterLookupQuery, CreateCharacterRequestDto},
-    },
+    characters,
     compositions::{
         dto::{CompositionsQuery, CreateCompositionRequestDto, UpdateCompositionRequestDto},
         service as compositions,
     },
-    guilds::{
-        dto::{CreateGuildRequestDto, UpdateGuildRequestDto},
-        service,
-    },
+    guilds::{dto::UpdateGuildRequestDto, service},
     state::AppState,
 };
 
 pub fn scope() -> Scope {
     web::scope("/guilds")
-        .route("", web::post().to(create))
+        .route(
+            "/discovery",
+            web::get().to(crate::battlenet::guild_imports::discovery),
+        )
+        .route(
+            "/discovery/sync",
+            web::post().to(crate::battlenet::linking::retry),
+        )
+        .route(
+            "/import",
+            web::post().to(crate::battlenet::guild_imports::create),
+        )
+        .route(
+            "/{guild_id}/sync",
+            web::get().to(crate::battlenet::guild_imports::sync_status),
+        )
+        .route(
+            "/{guild_id}/sync",
+            web::post().to(crate::battlenet::guild_imports::sync_retry),
+        )
         .route("", web::get().to(list))
         .route("/{guild_id}", web::get().to(get))
         .route("/{guild_id}", web::patch().to(update))
         .route("/{guild_id}", web::delete().to(delete))
         .route("/{guild_id}/characters", web::get().to(characters_list))
-        .route("/{guild_id}/characters", web::post().to(characters_create))
-        .route(
-            "/{guild_id}/characters/lookup",
-            web::get().to(characters_lookup),
-        )
         .route("/{guild_id}/compositions", web::get().to(compositions_list))
         .route(
             "/{guild_id}/compositions",
@@ -61,14 +69,6 @@ pub fn scope() -> Scope {
 
 pub fn invite_scope() -> Scope {
     web::scope("/guild-invites").route("/{invite_code}/accept", web::post().to(invites::accept))
-}
-
-async fn create(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    payload: web::Json<CreateGuildRequestDto>,
-) -> actix_web::Result<HttpResponse> {
-    Ok(service::create_guild_response(state, req, payload.into_inner()).await?)
 }
 
 async fn list(state: web::Data<AppState>, req: HttpRequest) -> actix_web::Result<HttpResponse> {
@@ -112,36 +112,6 @@ async fn characters_list(
         characters::service::list_guild_characters_response(state, req, guild_id.into_inner())
             .await?,
     )
-}
-
-async fn characters_create(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    guild_id: web::Path<Uuid>,
-    payload: web::Json<CreateCharacterRequestDto>,
-) -> actix_web::Result<HttpResponse> {
-    Ok(characters::manage::create_character_response(
-        state,
-        req,
-        guild_id.into_inner(),
-        payload.into_inner(),
-    )
-    .await?)
-}
-
-async fn characters_lookup(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    guild_id: web::Path<Uuid>,
-    query: web::Query<CharacterLookupQuery>,
-) -> actix_web::Result<HttpResponse> {
-    Ok(characters::manage::lookup_character_response(
-        state,
-        req,
-        guild_id.into_inner(),
-        query.into_inner(),
-    )
-    .await?)
 }
 
 async fn compositions_list(
