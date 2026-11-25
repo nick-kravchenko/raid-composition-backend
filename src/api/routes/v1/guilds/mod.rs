@@ -38,6 +38,8 @@ pub fn scope() -> Scope {
         .route("/{guild_id}", web::patch().to(update))
         .route("/{guild_id}", web::delete().to(delete))
         .route("/{guild_id}/characters", web::get().to(characters_list))
+        .route("/{guild_id}/rank-mappings", web::get().to(ranks_list))
+        .route("/{guild_id}/rank-mappings", web::put().to(ranks_save))
         .route("/{guild_id}/compositions", web::get().to(compositions_list))
         .route(
             "/{guild_id}/compositions",
@@ -110,6 +112,26 @@ async fn characters_list(
 ) -> actix_web::Result<HttpResponse> {
     Ok(
         characters::service::list_guild_characters_response(state, req, guild_id.into_inner())
+            .await?,
+    )
+}
+
+async fn ranks_list(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    guild_id: web::Path<Uuid>,
+) -> actix_web::Result<HttpResponse> {
+    Ok(characters::ranks::list_response(state, req, guild_id.into_inner()).await?)
+}
+
+async fn ranks_save(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    guild_id: web::Path<Uuid>,
+    payload: web::Json<characters::ranks::SaveRankMappingsRequestDto>,
+) -> actix_web::Result<HttpResponse> {
+    Ok(
+        characters::ranks::save_response(state, req, guild_id.into_inner(), payload.into_inner())
             .await?,
     )
 }

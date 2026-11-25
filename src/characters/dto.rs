@@ -37,6 +37,15 @@ pub enum CharacterRank {
     Alt,
 }
 
+impl CharacterRank {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Alt => "alt",
+        }
+    }
+}
+
 impl FromStr for CharacterRank {
     type Err = ();
 
@@ -107,7 +116,11 @@ pub struct CharacterDto {
     pub race: String,
     pub spec: String,
     pub role: CharacterRole,
+    /// The effective rank: the override, or the automatic rank.
     pub rank: CharacterRank,
+    pub rank_override: Option<CharacterRank>,
+    /// What the guild's in-game rank mapping gives without an override.
+    pub automatic_rank: CharacterRank,
     pub guild_rank: Option<i32>,
     pub guild_rank_name: Option<String>,
     pub battlenet: Option<CharacterBattleNetSnapshotDto>,

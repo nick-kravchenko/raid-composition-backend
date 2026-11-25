@@ -907,6 +907,77 @@ mod deploy_smoke_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "unset preferences can be saved");
 
+        // Rank mapping: leaders only, overrides win, "auto" follows the mapping again.
+        let mapped = insert_roster_character(&state, guild_id, "forever", None, None).await;
+        insert_identity(&state, mapped).await;
+        let mappings_uri = format!("/api/v1/guilds/{guild_id}/rank-mappings");
+        let save = |rank: &str| {
+            Some(json!({
+                "game_version": "forever",
+                "mappings": [{ "guild_rank": 2, "character_rank": rank }],
+            }))
+        };
+        let (status, body) = send(&admin, "PUT", mappings_uri.clone(), save("main")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let source: Uuid = sqlx::query_scalar("insert into bnet_guilds (guild_id, region, game_version, provider_id, slug, name) values ($1, 'eu', 'forever', $2, 'smoke', 'Smoke') returning id")
+            .bind(guild_id)
+            .bind(i64::from(Uuid::new_v4().as_fields().0) + 1)
+            .fetch_one(&state.db_pool)
+            .await
+            .expect("association should insert");
+        sqlx::query("insert into bnet_roster_members (bnet_guild_id, character_id, guild_rank) values ($1, $2, 2)")
+            .bind(source)
+            .bind(mapped)
+            .execute(&state.db_pool)
+            .await
+            .expect("roster evidence should insert");
+        for (user, expected) in [
+            (&raider, StatusCode::FORBIDDEN),
+            (&applicant, StatusCode::FORBIDDEN),
+            (&outsider, StatusCode::NOT_FOUND),
+        ] {
+            let (status, _) = send(user, "GET", mappings_uri.clone(), None).await;
+            assert_eq!(status, expected);
+            let (status, _) = send(user, "PUT", mappings_uri.clone(), save("main")).await;
+            assert_eq!(status, expected);
+        }
+        let duplicate = json!({
+            "game_version": "forever",
+            "mappings": [
+                { "guild_rank": 2, "character_rank": "main" },
+                { "guild_rank": 2, "character_rank": "alt" },
+            ],
+        });
+        let (status, _) = send(&admin, "PUT", mappings_uri.clone(), Some(duplicate)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, ranks) = send(&admin, "PUT", mappings_uri.clone(), save("main")).await;
+        assert_eq!(status, StatusCode::OK, "{ranks}");
+        assert_eq!(ranks["ranks"][0]["guild_rank"], 2);
+        assert_eq!(ranks["ranks"][0]["character_rank"], "main");
+        assert_eq!(ranks["ranks"][0]["character_count"], 1);
+        let mapped_uri = format!("/api/v1/characters/{mapped}");
+        for (choice, rank, rank_override) in [
+            ("auto", "main", Value::Null),
+            ("alt", "alt", json!("alt")),
+            ("auto", "main", Value::Null),
+        ] {
+            let (status, body) = send(
+                &admin,
+                "PUT",
+                mapped_uri.clone(),
+                Some(json!({ "spec": "", "role": "unknown", "rank": choice })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["character"]["rank"], rank, "{choice}");
+            assert_eq!(body["character"]["rank_override"], rank_override);
+            assert_eq!(body["character"]["automatic_rank"], "main");
+        }
+        let (status, _) = send(&admin, "PUT", mappings_uri.clone(), save("alt")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = send(&admin, "GET", mapped_uri, None).await;
+        assert_eq!(body["character"]["rank"], "alt", "saving re-ranks at once");
+
         // Deleting: unmanaged records only, and never by someone who cannot manage them.
         let spare = insert_roster_character(&state, guild_id, "classicann", None, None).await;
         let spare_uri = format!("/api/v1/characters/{spare}");

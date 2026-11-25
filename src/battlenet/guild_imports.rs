@@ -247,6 +247,7 @@ async fn apply_roster(
     touched.sort();
     touched.dedup();
     persistence::recompute_provider_memberships(tx, &touched).await?;
+    crate::characters::ranks::recompute_roster_ranks(tx, source.id).await?;
     sqlx::query("update bnet_guilds set observed_at=clock_timestamp() where id=$1")
         .bind(source.id)
         .execute(&mut **tx)
@@ -772,6 +773,69 @@ mod roster_import_tests {
         let untouched: i64 = sqlx::query_scalar("select count(*) from characters c where c.name=$1 and c.deleted_at is null and not exists(select 1 from bnet_character_identities bi where bi.character_id=c.id)")
             .bind(&ambiguous.character.name).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(untouched, 2, "ambiguous records are never merged");
+        tx.rollback().await.unwrap();
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires isolated PostgreSQL via BNET_TEST_DATABASE_URL"]
+    async fn mapped_ranks_follow_the_roster_and_overrides_win() {
+        let pool = pool().await;
+        let mut tx = pool.begin().await.unwrap();
+        let (first, second) = (
+            resolve(&mut tx, unique_id()).await,
+            resolve(&mut tx, unique_id()).await,
+        );
+        for (guild, guild_rank, rank) in [
+            (first.guild_id, 1, "main"),
+            (first.guild_id, 4, "alt"),
+            (second.guild_id, 4, "main"),
+        ] {
+            sqlx::query("insert into guild_rank_mappings(guild_id,game_version,guild_rank,character_rank) values($1,'forever',$2,$3)")
+                .bind(guild).bind(guild_rank).bind(rank).execute(&mut *tx).await.unwrap();
+        }
+        // The other game's mapping for the same site guild must not apply.
+        sqlx::query("insert into guild_rank_mappings(guild_id,game_version,guild_rank,character_rank) values($1,'classicann',7,'main')")
+            .bind(first.guild_id).execute(&mut *tx).await.unwrap();
+        let ranks = async |tx: &mut Transaction<'_, Postgres>, members: &[&RosterMember]| {
+            let mut out = Vec::new();
+            for m in members {
+                let id = placement(tx, m).await.0;
+                out.push(
+                    sqlx::query_scalar::<_, String>("select rank from characters where id=$1")
+                        .bind(id)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .unwrap(),
+                );
+            }
+            out
+        };
+        let (officer, officer_alt, social, unmapped) = (member(1), member(1), member(4), member(7));
+        let all = [&officer, &officer_alt, &social, &unmapped];
+        let roster: Vec<RosterMember> = all.iter().map(|m| (*m).clone()).collect();
+        apply(&mut tx, &first, &roster).await;
+        assert_eq!(ranks(&mut tx, &all).await, ["main", "main", "alt", "alt"]);
+
+        let overridden = placement(&mut tx, &officer_alt).await.0;
+        sqlx::query("update characters set rank_override='alt', rank='alt' where id=$1")
+            .bind(overridden)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        apply(&mut tx, &first, &roster).await;
+        assert_eq!(ranks(&mut tx, &all).await, ["main", "alt", "alt", "alt"]);
+
+        // A demotion, a departure and a transfer all follow without touching the override.
+        let demoted = RosterMember {
+            rank: 4,
+            ..officer.clone()
+        };
+        apply(&mut tx, &first, &[demoted, officer_alt.clone()]).await;
+        assert_eq!(ranks(&mut tx, &all).await, ["alt", "alt", "alt", "alt"]);
+        apply(&mut tx, &second, &[social.clone(), officer_alt.clone()]).await;
+        assert_eq!(ranks(&mut tx, &all).await, ["alt", "alt", "main", "alt"]);
+        apply(&mut tx, &second, &[]).await;
+        assert_eq!(ranks(&mut tx, &all).await, ["alt", "alt", "alt", "alt"]);
         tx.rollback().await.unwrap();
     }
 

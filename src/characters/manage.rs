@@ -20,6 +20,7 @@ use crate::{
 pub struct UpdateCharacterRequestDto {
     pub spec: String,
     pub role: String,
+    /// `main` or `alt` overrides the in-game rank mapping; `auto` follows it.
     pub rank: String,
     pub player_name: Option<String>,
 }
@@ -28,7 +29,7 @@ pub struct UpdateCharacterRequestDto {
 struct ValidatedPreferences {
     spec: String,
     role: String,
-    rank: String,
+    rank_override: Option<&'static str>,
 }
 
 #[derive(Debug, FromRow)]
@@ -54,10 +55,17 @@ pub async fn update_character_response(
         .then(|| normalize_player_name(payload.player_name.as_deref()))
         .flatten();
 
+    let mut transaction = state.db_pool.begin().await?;
+    // Locked before the mapping is read below, so a mapping saved meanwhile is not overwritten.
+    sqlx::query("select id from characters where id = $1 for update")
+        .bind(character_id)
+        .execute(&mut *transaction)
+        .await?;
     sqlx::query(
         r#"
         update characters
-        set spec = $2, role = $3, rank = $4, player_name = $5
+        set spec = $2, role = $3, rank_override = $4, player_name = $5,
+            rank = character_effective_rank(id, $4)
         where id = $1
           and deleted_at is null
         "#,
@@ -65,10 +73,11 @@ pub async fn update_character_response(
     .bind(character_id)
     .bind(&preferences.spec)
     .bind(&preferences.role)
-    .bind(&preferences.rank)
+    .bind(preferences.rank_override)
     .bind(player_name)
-    .execute(&state.db_pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
 
     let character = fetch_character_dto(&state.db_pool, character_id, context.user_id).await?;
     let mut response = HttpResponse::Ok();
@@ -242,16 +251,22 @@ fn validate_preferences(
 ) -> Result<ValidatedPreferences, ApiError> {
     let role = payload.role.trim().to_ascii_lowercase();
     let rank = payload.rank.trim().to_ascii_lowercase();
-    if role.parse::<CharacterRole>().is_err() || rank.parse::<CharacterRank>().is_err() {
-        return Err(ApiError::bad_request(
-            "character.validation_failed",
-            "Character payload is invalid.",
-        ));
+    let rank_override = match rank.as_str() {
+        "auto" => None,
+        value => Some(
+            value
+                .parse::<CharacterRank>()
+                .map_err(|_| validation_failed())?
+                .as_str(),
+        ),
+    };
+    if role.parse::<CharacterRole>().is_err() {
+        return Err(validation_failed());
     }
     Ok(ValidatedPreferences {
         spec: payload.spec.trim().to_string(),
         role,
-        rank,
+        rank_override,
     })
 }
 
@@ -260,6 +275,13 @@ fn normalize_player_name(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+fn validation_failed() -> ApiError {
+    ApiError::bad_request(
+        "character.validation_failed",
+        "Character payload is invalid.",
+    )
 }
 
 fn provider_managed() -> ApiError {
@@ -289,14 +311,19 @@ mod tests {
             ValidatedPreferences {
                 spec: "Fury".to_string(),
                 role: "melee".to_string(),
-                rank: "main".to_string(),
+                rank_override: Some("main"),
             }
         );
     }
 
     #[test]
     fn unset_imported_preferences_can_be_saved() {
-        assert!(validate_preferences(&payload("", "unknown", "alt")).is_ok());
+        assert_eq!(
+            validate_preferences(&payload("", "unknown", "auto"))
+                .expect("valid")
+                .rank_override,
+            None
+        );
     }
 
     #[test]
