@@ -27,6 +27,7 @@ struct GuildRow {
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
     membership_role: String,
+    game_versions: Vec<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -65,7 +66,8 @@ pub async fn list_guilds_response(
     let guilds = sqlx::query_as::<_, GuildRow>(
         r#"
         select g.id, g.name, g.realm, g.region, g.faction,
-               g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role
+               g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role,
+               guild_game_versions(g.id) as game_versions
         from guilds g
         join guild_memberships gm on gm.guild_id = g.id
         where gm.user_id = $1
@@ -141,7 +143,7 @@ pub async fn update_guild_response(
         where id = $1
           and deleted_at is null
         returning id, name, realm, region, faction, created_at, updated_at, deleted_at,
-                  'admin'::text as membership_role
+                  'admin'::text as membership_role, guild_game_versions(id) as game_versions
         "#,
     )
     .bind(guild_id)
@@ -537,7 +539,8 @@ async fn load_visible_guild(
     sqlx::query_as::<_, GuildRow>(
         r#"
         select g.id, g.name, g.realm, g.region, g.faction,
-               g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role
+               g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role,
+               guild_game_versions(g.id) as game_versions
         from guilds g
         join guild_memberships gm on gm.guild_id = g.id
         where g.id = $1
@@ -618,6 +621,7 @@ fn guild_row_to_dto(row: GuildRow, invite_url: Option<String>) -> Result<GuildDt
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
         membership_role: parse_role(&row.membership_role)?,
+        game_versions: row.game_versions,
     })
 }
 

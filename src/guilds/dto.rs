@@ -82,6 +82,8 @@ pub struct GuildDto {
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub membership_role: GuildRole,
+    /// Games this guild is imported for or has characters in.
+    pub game_versions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

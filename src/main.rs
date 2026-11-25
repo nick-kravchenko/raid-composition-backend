@@ -996,6 +996,31 @@ mod deploy_smoke_tests {
             "a name alone maps nothing"
         );
 
+        let (_, seen) = send(&admin, "GET", format!("/api/v1/guilds/{guild_id}"), None).await;
+        assert_eq!(
+            seen["guild"]["game_versions"],
+            json!(["classicann", "forever"])
+        );
+        let single: Uuid = sqlx::query_scalar(
+            "insert into guilds (name, realm, region, faction) values ('Single', 'smoke', 'eu', 'horde') returning id",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, single, admin.id, "admin").await;
+        let single_uri = format!("/api/v1/guilds/{single}");
+        let (_, seen) = send(&admin, "GET", single_uri.clone(), None).await;
+        assert_eq!(seen["guild"]["game_versions"], json!([]));
+        insert_roster_character(&state, single, "forever", None, None).await;
+        let (_, seen) = send(
+            &admin,
+            "PATCH",
+            single_uri,
+            Some(json!({ "name": "Single game" })),
+        )
+        .await;
+        assert_eq!(seen["guild"]["game_versions"], json!(["forever"]));
+
         // Deleting: unmanaged records only, and never by someone who cannot manage them.
         let spare = insert_roster_character(&state, guild_id, "classicann", None, None).await;
         let spare_uri = format!("/api/v1/characters/{spare}");
