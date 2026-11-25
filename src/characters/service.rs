@@ -296,7 +296,17 @@ fn select_character_columns() -> &'static str {
         c.rank_override,
         character_effective_rank(c.id, null) as automatic_rank,
         (select rm.guild_rank from bnet_roster_members rm where rm.character_id = c.id and rm.active limit 1) as guild_rank,
-        (select rm.guild_rank_name from bnet_roster_members rm where rm.character_id = c.id and rm.active limit 1) as guild_rank_name,
+        (
+            select coalesce(m.name, rm.guild_rank_name)
+            from bnet_roster_members rm
+            join bnet_guilds bg on bg.id = rm.bnet_guild_id
+            left join guild_rank_mappings m
+                on m.guild_id = bg.guild_id
+                and m.game_version = bg.game_version
+                and m.guild_rank = rm.guild_rank
+            where rm.character_id = c.id and rm.active
+            limit 1
+        ) as guild_rank_name,
         c.created_at,
         c.updated_at,
         c.deleted_at,

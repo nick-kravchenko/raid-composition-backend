@@ -975,8 +975,26 @@ mod deploy_smoke_tests {
         }
         let (status, _) = send(&admin, "PUT", mappings_uri.clone(), save("alt")).await;
         assert_eq!(status, StatusCode::OK);
-        let (_, body) = send(&admin, "GET", mapped_uri, None).await;
+        let (_, body) = send(&admin, "GET", mapped_uri.clone(), None).await;
         assert_eq!(body["character"]["rank"], "alt", "saving re-ranks at once");
+        let named = json!({
+            "game_version": "forever",
+            "mappings": [
+                { "guild_rank": 2, "character_rank": null, "name": " Officer " },
+                { "guild_rank": 3, "character_rank": null, "name": " " },
+            ],
+        });
+        let (status, ranks) = send(&admin, "PUT", mappings_uri.clone(), Some(named)).await;
+        assert_eq!(status, StatusCode::OK, "{ranks}");
+        assert_eq!(ranks["ranks"].as_array().expect("ranks").len(), 1);
+        assert_eq!(ranks["ranks"][0]["guild_rank_name"], "Officer");
+        assert!(ranks["ranks"][0]["character_rank"].is_null());
+        let (_, body) = send(&admin, "GET", mapped_uri, None).await;
+        assert_eq!(body["character"]["guild_rank_name"], "Officer");
+        assert_eq!(
+            body["character"]["rank"], "alt",
+            "a name alone maps nothing"
+        );
 
         // Deleting: unmanaged records only, and never by someone who cannot manage them.
         let spare = insert_roster_character(&state, guild_id, "classicann", None, None).await;

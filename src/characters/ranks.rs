@@ -15,6 +15,7 @@ use crate::{
 };
 
 const MAX_GUILD_RANK: i32 = 99;
+const MAX_NAME_CHARS: usize = 30;
 
 #[derive(Debug, Deserialize)]
 pub struct SaveRankMappingsRequestDto {
@@ -25,7 +26,17 @@ pub struct SaveRankMappingsRequestDto {
 #[derive(Debug, Deserialize)]
 pub struct RankMappingDto {
     pub guild_rank: i32,
-    pub character_rank: CharacterRank,
+    pub character_rank: Option<CharacterRank>,
+    pub name: Option<String>,
+}
+
+impl RankMappingDto {
+    fn name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -35,7 +46,6 @@ struct GuildRankRow {
     guild_rank_name: Option<String>,
     character_rank: Option<String>,
     character_count: i64,
-    examples: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,7 +91,8 @@ pub async fn list_response(
     ranks_response(&state.db_pool, guild_id, refreshed_cookie).await
 }
 
-/// Replaces one game's mapping. Ranks left out fall back to alt; overrides are never touched.
+/// Replaces one game's rank names and mapping. Ranks without a mapping count as alt; overrides are
+/// never touched.
 pub async fn save_response(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -119,13 +130,17 @@ pub async fn save_response(
         .execute(&mut *tx)
         .await?;
     for mapping in &payload.mappings {
+        if mapping.character_rank.is_none() && mapping.name().is_none() {
+            continue;
+        }
         sqlx::query(
-            "insert into guild_rank_mappings (guild_id, game_version, guild_rank, character_rank) values ($1, $2, $3, $4)",
+            "insert into guild_rank_mappings (guild_id, game_version, guild_rank, character_rank, name) values ($1, $2, $3, $4, $5)",
         )
         .bind(guild_id)
         .bind(game)
         .bind(mapping.guild_rank)
-        .bind(mapping.character_rank.as_str())
+        .bind(mapping.character_rank.map(CharacterRank::as_str))
+        .bind(mapping.name())
         .execute(&mut *tx)
         .await?;
     }
@@ -148,10 +163,12 @@ async fn require_leader(pool: &PgPool, guild_id: Uuid, user_id: Uuid) -> Result<
 
 fn validate(mappings: &[RankMappingDto]) -> Result<(), ApiError> {
     let mut seen = HashSet::new();
-    if mappings
-        .iter()
-        .any(|m| !(0..=MAX_GUILD_RANK).contains(&m.guild_rank) || !seen.insert(m.guild_rank))
-    {
+    if mappings.iter().any(|m| {
+        !(0..=MAX_GUILD_RANK).contains(&m.guild_rank)
+            || !seen.insert(m.guild_rank)
+            || m.name()
+                .is_some_and(|name| name.chars().count() > MAX_NAME_CHARS)
+    }) {
         return Err(ApiError::bad_request(
             "guild.invalid_rank_mapping",
             "Rank mapping is invalid.",
@@ -170,21 +187,20 @@ async fn ranks_response(
         r#"
         with held as (
             select bg.game_version, rm.guild_rank, max(rm.guild_rank_name) as guild_rank_name,
-                count(*) as character_count,
-                (array_agg(c.name order by c.name))[1:3] as examples
+                count(*) as character_count
             from bnet_guilds bg
             join bnet_roster_members rm on rm.bnet_guild_id = bg.id and rm.active
             join characters c on c.id = rm.character_id and c.deleted_at is null
             where bg.guild_id = $1
             group by bg.game_version, rm.guild_rank
         ), mapped as (
-            select game_version, guild_rank, character_rank
+            select game_version, guild_rank, character_rank, name
             from guild_rank_mappings
             where guild_id = $1
         )
-        select game_version, guild_rank, held.guild_rank_name, mapped.character_rank,
-            coalesce(held.character_count, 0) as character_count,
-            coalesce(held.examples, '{}') as examples
+        select game_version, guild_rank, mapped.character_rank,
+            coalesce(mapped.name, held.guild_rank_name) as guild_rank_name,
+            coalesce(held.character_count, 0) as character_count
         from held
         full join mapped using (game_version, guild_rank)
         order by game_version, guild_rank
@@ -207,7 +223,8 @@ mod tests {
     fn mapping(guild_rank: i32) -> RankMappingDto {
         RankMappingDto {
             guild_rank,
-            character_rank: CharacterRank::Main,
+            character_rank: Some(CharacterRank::Main),
+            name: None,
         }
     }
 
@@ -218,5 +235,13 @@ mod tests {
         assert!(validate(&[mapping(3), mapping(3)]).is_err());
         assert!(validate(&[mapping(-1)]).is_err());
         assert!(validate(&[mapping(MAX_GUILD_RANK + 1)]).is_err());
+        let named = |name: &str| RankMappingDto {
+            name: Some(name.to_string()),
+            ..mapping(1)
+        };
+        assert!(validate(&[named(&"ї".repeat(MAX_NAME_CHARS))]).is_ok());
+        assert!(validate(&[named(&"x".repeat(MAX_NAME_CHARS + 1))]).is_err());
+        assert_eq!(named(" Officer ").name(), Some("Officer"));
+        assert_eq!(named("  ").name(), None);
     }
 }

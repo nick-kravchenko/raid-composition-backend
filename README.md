@@ -286,8 +286,8 @@ Base path: `/api/v1`
 | `POST` | `/guild-invites/{invite_code}/accept` | Accepts an invite and adds the current user as an applicant. |
 | `GET` | `/guilds/{guild_id}/members` | Lists members for a guild where the current user has membership. |
 | `PATCH` | `/guilds/{guild_id}/members/{user_id}` | Promotes an applicant to raider or officer. Requires guild admin membership. |
-| `GET` | `/guilds/{guild_id}/rank-mappings` | Lists in-game ranks per game with their main/alt mapping. Requires guild management. |
-| `PUT` | `/guilds/{guild_id}/rank-mappings` | Replaces one game's mapping and re-ranks its roster. Requires CSRF and guild management. |
+| `GET` | `/guilds/{guild_id}/rank-mappings` | Lists in-game ranks per game with their entered names and main/alt mapping. Requires guild management. |
+| `PUT` | `/guilds/{guild_id}/rank-mappings` | Replaces one game's rank names and mapping and re-ranks its roster. Requires CSRF and guild management. |
 | `PUT` | `/characters/{character_id}` | Updates `spec`, `role`, `rank` and, while unowned, `player_name`. `rank` is `main` or `alt` to override the guild's mapping, or `auto` to follow it. Identity fields are ignored. |
 | `DELETE` | `/characters/{character_id}/owner` | Releases an owner that Battle.net does not currently confirm. Requires CSRF and guild management; guild admin if the owner was verified earlier. |
 | `DELETE` | `/characters/{character_id}` | Deletes a legacy character. Returns `409` for imported ones. |
