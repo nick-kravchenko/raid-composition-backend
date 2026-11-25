@@ -907,6 +907,33 @@ mod deploy_smoke_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "unset preferences can be saved");
 
+        // Spec and role follow talents unless chosen by hand; clearing the choice follows them again.
+        sqlx::query("insert into character_talents (character_id, spec, role, trees) values ($1, 'Protection', 'tank', '[]')")
+            .bind(main_id)
+            .execute(&state.db_pool)
+            .await
+            .expect("talents should insert");
+        for (spec, role, expected_spec, expected_role, manual) in [
+            ("", "unknown", "Protection", "tank", false),
+            ("Arms", "melee", "Arms", "melee", true),
+            ("", "tank", "", "tank", true),
+        ] {
+            let (status, body) = send(
+                &admin,
+                "PUT",
+                main_uri.clone(),
+                Some(json!({
+                    "spec": spec, "role": role, "rank": "alt", "player_name": "Lazykit",
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["character"]["spec"], expected_spec);
+            assert_eq!(body["character"]["role"], expected_role);
+            assert_eq!(body["character"]["spec_manual"], manual);
+            assert_eq!(body["character"]["talent_spec"], "Protection");
+        }
+
         // Rank mapping: leaders only, overrides win, "auto" follows the mapping again.
         let mapped = insert_roster_character(&state, guild_id, "forever", None, None).await;
         insert_identity(&state, mapped).await;

@@ -116,6 +116,11 @@ pub struct CharacterDto {
     pub race: String,
     pub spec: String,
     pub role: CharacterRole,
+    /// Spec and role were chosen by hand instead of following the imported talents.
+    pub spec_manual: bool,
+    /// Talent trees with points, most first.
+    pub talents: Option<Value>,
+    pub talent_spec: Option<String>,
     /// The effective rank: the override, or the automatic rank.
     pub rank: CharacterRank,
     pub rank_override: Option<CharacterRank>,

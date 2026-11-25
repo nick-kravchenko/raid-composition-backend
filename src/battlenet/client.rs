@@ -207,6 +207,20 @@ impl<'a> BattleNetClient<'a> {
             .await
     }
 
+    pub async fn specializations(
+        &self,
+        token: &str,
+        game: super::dto::ImportGame,
+        realm: Option<&str>,
+        slug: &str,
+    ) -> Result<Option<Value>, BattleNetError> {
+        self.get_json_or_none(
+            token,
+            &build_specializations_url(game, realm.unwrap_or(""), slug),
+        )
+        .await
+    }
+
     pub async fn character_media_for_game(
         &self,
         token: &str,
@@ -352,6 +366,15 @@ pub fn build_character_media_url(
     )
 }
 
+pub fn build_specializations_url(
+    game: super::dto::ImportGame,
+    realm_slug: &str,
+    character_name: &str,
+) -> String {
+    let url = build_character_url("eu", game.as_str(), realm_slug, character_name);
+    url.replacen("?namespace=", "/specializations?namespace=", 1)
+}
+
 /// EU-only integration routes. Forever uses guild slugs without a realm segment.
 pub fn build_guild_url(
     game: super::dto::ImportGame,
@@ -399,6 +422,14 @@ mod integration_contract_tests {
         assert_eq!(
             build_guild_url(ImportGame::Forever, None, "My Guild", true).unwrap(),
             "https://eu.api.blizzard.com/data/wow/guild/my%20guild/roster?namespace=profile-forever-eu&locale=en_GB"
+        );
+        assert_eq!(
+            build_specializations_url(ImportGame::Forever, "", "Judgement-Judy"),
+            "https://eu.api.blizzard.com/profile/wow/character/judgement-judy/specializations?namespace=profile-forever-eu&locale=en_GB"
+        );
+        assert_eq!(
+            build_specializations_url(ImportGame::ClassicAnn, "spineshatter", "Kravá"),
+            "https://eu.api.blizzard.com/profile/wow/character/spineshatter/krav%C3%A1/specializations?namespace=profile-classicann-eu&locale=en_GB"
         );
         assert!(build_guild_url(ImportGame::ClassicAnn, None, "guild", true).is_err());
         assert!(build_guild_url(ImportGame::Forever, None, "", true).is_err());

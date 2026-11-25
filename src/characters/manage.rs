@@ -18,6 +18,7 @@ use crate::{
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateCharacterRequestDto {
+    /// An empty spec with an unknown role follows the imported talents.
     pub spec: String,
     pub role: String,
     /// `main` or `alt` overrides the in-game rank mapping; `auto` follows it.
@@ -29,6 +30,7 @@ pub struct UpdateCharacterRequestDto {
 struct ValidatedPreferences {
     spec: String,
     role: String,
+    spec_manual: bool,
     rank_override: Option<&'static str>,
 }
 
@@ -63,11 +65,15 @@ pub async fn update_character_response(
         .await?;
     sqlx::query(
         r#"
-        update characters
-        set spec = $2, role = $3, rank_override = $4, player_name = $5,
-            rank = character_effective_rank(id, $4)
-        where id = $1
-          and deleted_at is null
+        update characters c
+        set spec = case when $6 then $2 else coalesce(t.spec, '') end,
+            role = case when $6 then $3 else coalesce(t.role, 'unknown') end,
+            spec_manual = $6, rank_override = $4, player_name = $5,
+            rank = character_effective_rank(c.id, $4)
+        from (select $1::uuid as id) target
+        left join character_talents t on t.character_id = target.id
+        where c.id = target.id
+          and c.deleted_at is null
         "#,
     )
     .bind(character_id)
@@ -75,6 +81,7 @@ pub async fn update_character_response(
     .bind(&preferences.role)
     .bind(preferences.rank_override)
     .bind(player_name)
+    .bind(preferences.spec_manual)
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
@@ -263,8 +270,10 @@ fn validate_preferences(
     if role.parse::<CharacterRole>().is_err() {
         return Err(validation_failed());
     }
+    let spec = payload.spec.trim().to_string();
     Ok(ValidatedPreferences {
-        spec: payload.spec.trim().to_string(),
+        spec_manual: !spec.is_empty() || role != "unknown",
+        spec,
         role,
         rank_override,
     })
@@ -311,6 +320,7 @@ mod tests {
             ValidatedPreferences {
                 spec: "Fury".to_string(),
                 role: "melee".to_string(),
+                spec_manual: true,
                 rank_override: Some("main"),
             }
         );
@@ -319,10 +329,13 @@ mod tests {
     #[test]
     fn unset_imported_preferences_can_be_saved() {
         assert_eq!(
-            validate_preferences(&payload("", "unknown", "auto"))
-                .expect("valid")
-                .rank_override,
-            None
+            validate_preferences(&payload("", "unknown", "auto")).expect("valid"),
+            ValidatedPreferences {
+                spec: String::new(),
+                role: "unknown".to_string(),
+                spec_manual: false,
+                rank_override: None,
+            }
         );
     }
 

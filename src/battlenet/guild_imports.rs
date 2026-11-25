@@ -164,6 +164,10 @@ pub async fn import_guild(
     }
     let result = apply_roster(&mut tx, &source, &members, observed_after).await?;
     tx.commit().await?;
+    // The roster above stays applied whatever happens to the slower talent requests.
+    if let Some(guard) = guard {
+        super::talents::refresh_roster(state, &client, &token, game, &members, guard).await?;
+    }
     Ok(result)
 }
 
@@ -487,8 +491,9 @@ pub async fn create(
     } else {
         ("partial", Some("battlenet.partial_import"))
     };
-    sqlx::query("insert into bnet_sync_targets(bnet_guild_id,game_version,state,next_run_at,last_success_at,last_finished_at,imported_count,failed_count,error_code) values($1,$2,$5,now()+make_interval(secs=>$3),case when $5='succeeded' then now() end,now(),$4,$6,$7) on conflict(bnet_guild_id,game_version) do nothing")
-        .bind(source.id).bind(&d.game_version).bind(state.config.battlenet.sync_interval_seconds as f64).bind(result.imported_count).bind(state_name).bind(result.failed_count).bind(error_code).execute(&mut *tx).await?;
+    // Due at once: the worker reads talents, which would keep this request waiting too long.
+    sqlx::query("insert into bnet_sync_targets(bnet_guild_id,game_version,state,next_run_at,last_success_at,last_finished_at,imported_count,failed_count,error_code) values($1,$2,$4,now(),case when $4='succeeded' then now() end,now(),$3,$5,$6) on conflict(bnet_guild_id,game_version) do nothing")
+        .bind(source.id).bind(&d.game_version).bind(result.imported_count).bind(state_name).bind(result.failed_count).bind(error_code).execute(&mut *tx).await?;
     tx.commit().await?;
     let mut response = HttpResponse::Ok();
     if let Some(cookie) = refreshed {

@@ -177,6 +177,7 @@ A new installation needs configuration and migrations only; there are no seeds. 
 - Importing requires a fresh Battle.net confirmation that the user owns a character at in-game guild rank 0 or 1.
 - Importing attaches the importer's own site guild when they are its manually assigned admin and name, realm and faction match, so its roster and compositions stay in place. For WoW Forever, which has no realms, the site guild must already have Forever characters or compositions. Several matches are rejected as ambiguous. Otherwise a new site guild is created and matching characters move to it; compositions in their previous site guild then lose them.
 - Complete rosters set site roles: ranks 0 and 1 become `admin`, others `raider`. Roles granted on the site are stored separately and never overwritten. Incomplete or failed refreshes change no access. Once a Battle.net login expires it can no longer raise access, only keep or lower it, until the user reconnects.
+- Roster refreshes read each member's talents and set spec and role from the tree with the most points in the active group, unless they were chosen by hand. Characters without readable talents, or with a tie, keep their spec. Feral druids start as melee.
 - A character is main or alt by its manual override, else by the guild's mapping of its in-game rank, else alt. Roster refreshes apply mappings and never change overrides.
 - Refreshes are PostgreSQL-backed jobs with expiring leases, so several API processes can run and restarts resume due work. Failures back off from 30 seconds to one hour and honor `Retry-After`.
 - `reconnect_required` stops account refreshes until the user connects again. `partial` means some records were skipped.
@@ -288,7 +289,7 @@ Base path: `/api/v1`
 | `PATCH` | `/guilds/{guild_id}/members/{user_id}` | Promotes an applicant to raider or officer. Requires guild admin membership. |
 | `GET` | `/guilds/{guild_id}/rank-mappings` | Lists in-game ranks per game with their entered names and main/alt mapping. Requires guild management. |
 | `PUT` | `/guilds/{guild_id}/rank-mappings` | Replaces one game's rank names and mapping and re-ranks its roster. Requires CSRF and guild management. |
-| `PUT` | `/characters/{character_id}` | Updates `spec`, `role`, `rank` and, while unowned, `player_name`. `rank` is `main` or `alt` to override the guild's mapping, or `auto` to follow it. Identity fields are ignored. |
+| `PUT` | `/characters/{character_id}` | Updates `spec`, `role`, `rank` and, while unowned, `player_name`. An empty `spec` with role `unknown` follows the imported talents. `rank` is `main` or `alt` to override the guild's mapping, or `auto` to follow it. Identity fields are ignored. |
 | `DELETE` | `/characters/{character_id}/owner` | Releases an owner that Battle.net does not currently confirm. Requires CSRF and guild management; guild admin if the owner was verified earlier. |
 | `DELETE` | `/characters/{character_id}` | Deletes a legacy character. Returns `409` for imported ones. |
 | `POST` | `/characters/{character_id}/warcraftlogs/refresh` | Refreshes the authenticated user's Warcraft Logs snapshot for a character. Requires CSRF. |
