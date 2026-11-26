@@ -19,6 +19,7 @@ use crate::{
 #[derive(Debug, FromRow)]
 struct CharacterRow {
     id: Uuid,
+    level: Option<i32>,
     guild_id: Option<Uuid>,
     game_version: String,
     user_id: Option<Uuid>,
@@ -300,6 +301,7 @@ fn select_character_columns() -> &'static str {
         (select t.spec from character_talents t where t.character_id = c.id) as talent_spec,
         c.rank,
         c.rank_override,
+        greatest(c.level, b.level) as level,
         character_effective_rank(c.id, null) as automatic_rank,
         (select rm.guild_rank from bnet_roster_members rm where rm.character_id = c.id and rm.active limit 1) as guild_rank,
         (
@@ -360,6 +362,7 @@ fn character_row_to_dto(row: CharacterRow) -> Result<CharacterDto, ApiError> {
 
     Ok(CharacterDto {
         id: row.id,
+        level: row.level,
         guild_id: row.guild_id,
         game_version: row.game_version.parse().map_err(|_| ApiError::internal())?,
         user_id: row.user_id,

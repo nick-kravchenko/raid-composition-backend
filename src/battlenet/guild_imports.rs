@@ -561,6 +561,11 @@ mod tests {
         assert_eq!(roster.len(), 2);
         assert_eq!(roster[1].rank, 9);
         assert_eq!(roster[0].character.slug, "first-last");
+        assert_eq!(
+            roster[0].character.level, None,
+            "a missing level keeps the stored one"
+        );
+        assert_eq!(roster[1].character.level, Some(1));
     }
     #[test]
     fn only_the_confirmed_character_at_rank_zero_or_one_can_import() {
@@ -641,6 +646,7 @@ mod roster_import_tests {
                 realm: None,
                 class: "mage".into(),
                 race: "Human".into(),
+                level: Some(60),
             },
             rank,
             rank_name: None,

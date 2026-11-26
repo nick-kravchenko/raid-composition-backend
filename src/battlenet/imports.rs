@@ -22,6 +22,8 @@ pub struct ImportedCharacter {
     pub realm: Option<String>,
     pub class: String,
     pub race: String,
+    /// Absent from some provider payloads; then the stored level is kept.
+    pub level: Option<i32>,
 }
 
 #[derive(Debug, Default)]
@@ -204,6 +206,11 @@ pub fn parse_character(raw: &Value, game: ImportGame) -> Result<ImportedCharacte
         slug,
         surname,
         realm,
+        level: raw
+            .get("level")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|v| *v >= 0),
         class: named_or_indexed(
             raw.get("playable_class")
                 .or_else(|| raw.get("character_class")),
@@ -284,8 +291,8 @@ pub async fn upsert_character(
         if let Some(id) = persistence::unambiguous_candidate(&candidates)? {
             id
         } else {
-            sqlx::query_scalar("insert into characters(name,region,server,class,race,spec,role,rank,game_version,user_id,guild_id) values($1,'eu',$2,$3,$4,'','unknown','alt',$5,$6,$7) returning id")
-                .bind(&character.name).bind(&character.realm).bind(&character.class).bind(&character.race).bind(game.as_str()).bind(owner).bind(guild_id).fetch_one(&mut **tx).await.map_err(name_conflict)?
+            sqlx::query_scalar("insert into characters(name,region,server,class,race,spec,role,rank,game_version,user_id,guild_id,level) values($1,'eu',$2,$3,$4,'','unknown','alt',$5,$6,$7,$8) returning id")
+                .bind(&character.name).bind(&character.realm).bind(&character.class).bind(&character.race).bind(game.as_str()).bind(owner).bind(guild_id).bind(character.level).fetch_one(&mut **tx).await.map_err(name_conflict)?
         }
     };
     let row = sqlx::query_as::<_, (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>)>(
@@ -326,8 +333,8 @@ pub async fn upsert_character(
     sqlx::query("insert into bnet_character_identities(character_id,region,game_version,provider_id,slug,surname,realm_slug) values($1,'eu',$2,$3,$4,$5,$6) on conflict(character_id) do update set slug=excluded.slug,surname=excluded.surname,realm_slug=excluded.realm_slug,observed_at=now()")
         .bind(id).bind(game.as_str()).bind(character.provider_id).bind(&character.slug).bind(&character.surname).bind(&character.realm).execute(&mut **tx).await?;
     // Keep manually selected metadata/preferences on existing characters. Provider names remain canonical.
-    sqlx::query("update characters set name=$2,server=$3,user_id=coalesce(user_id,$4),guild_id=coalesce($5,guild_id),class=case when class='unknown' then $6 else class end,race=case when race='unknown' then $7 else race end where id=$1")
-        .bind(id).bind(&character.name).bind(&character.realm).bind(owner).bind(guild_id).bind(&character.class).bind(&character.race).execute(&mut **tx).await.map_err(name_conflict)?;
+    sqlx::query("update characters set name=$2,server=$3,user_id=coalesce(user_id,$4),guild_id=coalesce($5,guild_id),class=case when class='unknown' then $6 else class end,race=case when race='unknown' then $7 else race end,level=coalesce($8,level) where id=$1")
+        .bind(id).bind(&character.name).bind(&character.realm).bind(owner).bind(guild_id).bind(&character.class).bind(&character.race).bind(character.level).execute(&mut **tx).await.map_err(name_conflict)?;
     Ok(id)
 }
 
@@ -594,6 +601,7 @@ mod tests {
             realm: None,
             class: "mage".into(),
             race: "human".into(),
+            level: Some(60),
         };
         let guild_first = upsert_character(&mut tx, ImportGame::Forever, &c, None, None)
             .await
@@ -614,6 +622,25 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(values, ("Frost".into(), "ranged".into(), "main".into()));
+        // A later payload without a level keeps the stored one.
+        let level_kept = upsert_character(
+            &mut tx,
+            ImportGame::Forever,
+            &ImportedCharacter {
+                level: None,
+                ..c.clone()
+            },
+            Some(user),
+            None,
+        )
+        .await
+        .unwrap();
+        let level: Option<i32> = sqlx::query_scalar("select level from characters where id=$1")
+            .bind(level_kept)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(level, Some(60));
         assert_eq!(
             upsert_character(&mut tx, ImportGame::Forever, &c, Some(other), None)
                 .await
@@ -802,6 +829,7 @@ mod tests {
             realm: None,
             class: "mage".into(),
             race: "Human".into(),
+            level: Some(60),
         };
         let game = ImportGame::Forever;
         let (sold, kept) = (character(8_999_999_101), character(8_999_999_102));

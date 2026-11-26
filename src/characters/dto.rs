@@ -100,6 +100,8 @@ pub struct CharactersResponseDto {
 #[derive(Debug, Serialize)]
 pub struct CharacterDto {
     pub id: Uuid,
+    /// Highest level Battle.net reported, from the roster or the character's profile.
+    pub level: Option<i32>,
     pub guild_id: Option<Uuid>,
     pub game_version: GameVersion,
     pub user_id: Option<Uuid>,
