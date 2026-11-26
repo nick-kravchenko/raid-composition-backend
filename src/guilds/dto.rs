@@ -72,6 +72,8 @@ pub struct GuildsResponseDto {
 #[derive(Debug, Serialize)]
 pub struct GuildDto {
     pub id: Uuid,
+    /// Short code for links.
+    pub code: String,
     pub name: String,
     pub realm: String,
     pub region: String,

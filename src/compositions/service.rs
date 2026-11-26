@@ -25,6 +25,7 @@ const MAX_NAME_CHARS: usize = 100;
 #[derive(Debug, FromRow)]
 struct CompositionRow {
     id: Uuid,
+    number: i32,
     guild_id: Uuid,
     game_version: String,
     name: String,
@@ -65,7 +66,7 @@ pub async fn list_compositions_response(
 
     let rows = sqlx::query_as::<_, CompositionRow>(
         r#"
-        select id, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        select id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
         from compositions
         where guild_id = $1
           and deleted_at is null
@@ -109,6 +110,34 @@ pub async fn get_composition_response(
     ))
 }
 
+/// The composition a short link names by its number within the guild.
+pub async fn get_composition_by_number_response(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    guild_id: Uuid,
+    number: i32,
+) -> Result<HttpResponse, ApiError> {
+    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
+    guild_service::require_roster_access(&state.db_pool, guild_id, context.user_id).await?;
+    let composition_id = sqlx::query_scalar::<_, Uuid>(
+        "select id from compositions where guild_id = $1 and number = $2 and deleted_at is null",
+    )
+    .bind(guild_id)
+    .bind(number)
+    .fetch_optional(&state.db_pool)
+    .await?
+    .ok_or_else(composition_not_found)?;
+    let row = load_composition(&state.db_pool, guild_id, composition_id).await?;
+
+    Ok(json_response(
+        HttpResponse::Ok(),
+        refreshed_cookie,
+        CompositionResponseDto {
+            composition: row_to_dto(row)?,
+        },
+    ))
+}
+
 pub async fn create_composition_response(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -132,7 +161,7 @@ pub async fn create_composition_response(
         r#"
         insert into compositions (guild_id, game_version, name, raid_size, raids, created_by_user_id)
         values ($1, $2, $3, $4, $5, $6)
-        returning id, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        returning id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
         "#,
     )
     .bind(guild_id)
@@ -178,7 +207,7 @@ pub async fn update_composition_response(
           and guild_id = $2
           and revision = $6
           and deleted_at is null
-        returning id, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        returning id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
         "#,
     )
     .bind(composition_id)
@@ -258,7 +287,7 @@ async fn load_composition(
 ) -> Result<CompositionRow, ApiError> {
     sqlx::query_as::<_, CompositionRow>(
         r#"
-        select id, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        select id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
         from compositions
         where id = $1
           and guild_id = $2
@@ -377,6 +406,7 @@ fn parse_game_version(value: &str) -> Result<GameVersion, ApiError> {
 fn row_to_dto(row: CompositionRow) -> Result<CompositionDto, ApiError> {
     Ok(CompositionDto {
         id: row.id,
+        number: row.number,
         guild_id: row.guild_id,
         game_version: row.game_version.parse().map_err(|_| ApiError::internal())?,
         name: row.name,

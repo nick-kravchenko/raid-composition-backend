@@ -33,6 +33,7 @@ pub fn scope() -> Scope {
             "/{guild_id}/sync",
             web::post().to(crate::battlenet::guild_imports::sync_retry),
         )
+        .route("/by-code/{code}", web::get().to(by_code))
         .route("", web::get().to(list))
         .route("/{guild_id}", web::get().to(get))
         .route("/{guild_id}", web::patch().to(update))
@@ -44,6 +45,10 @@ pub fn scope() -> Scope {
         .route(
             "/{guild_id}/compositions",
             web::post().to(compositions_create),
+        )
+        .route(
+            "/{guild_id}/compositions/by-number/{number}",
+            web::get().to(compositions_by_number),
         )
         .route(
             "/{guild_id}/compositions/{composition_id}",
@@ -70,6 +75,14 @@ pub fn scope() -> Scope {
 
 async fn list(state: web::Data<AppState>, req: HttpRequest) -> actix_web::Result<HttpResponse> {
     Ok(service::list_guilds_response(state, req).await?)
+}
+
+async fn by_code(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    code: web::Path<String>,
+) -> actix_web::Result<HttpResponse> {
+    Ok(service::get_guild_by_code_response(state, req, code.into_inner()).await?)
 }
 
 async fn get(
@@ -168,6 +181,15 @@ async fn compositions_get(
 ) -> actix_web::Result<HttpResponse> {
     let (guild_id, composition_id) = path.into_inner();
     Ok(compositions::get_composition_response(state, req, guild_id, composition_id).await?)
+}
+
+async fn compositions_by_number(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: web::Path<(Uuid, i32)>,
+) -> actix_web::Result<HttpResponse> {
+    let (guild_id, number) = path.into_inner();
+    Ok(compositions::get_composition_by_number_response(state, req, guild_id, number).await?)
 }
 
 async fn compositions_update(

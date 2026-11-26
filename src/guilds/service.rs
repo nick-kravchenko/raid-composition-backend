@@ -16,6 +16,7 @@ use crate::{
 #[derive(Debug, FromRow)]
 struct GuildRow {
     id: Uuid,
+    code: String,
     name: String,
     realm: String,
     region: String,
@@ -52,7 +53,7 @@ pub async fn list_guilds_response(
     let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
     let guilds = sqlx::query_as::<_, GuildRow>(
         r#"
-        select g.id, g.name, g.realm, g.region, g.faction,
+        select g.id, g.code, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role,
                guild_game_versions(g.id) as game_versions
         from guilds g
@@ -96,6 +97,31 @@ pub async fn get_guild_response(
     ))
 }
 
+/// The guild a short link names, for members only; others get the same 404 as an unknown code.
+pub async fn get_guild_by_code_response(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    code: String,
+) -> Result<HttpResponse, ApiError> {
+    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
+    let guild_id = sqlx::query_scalar::<_, Uuid>(
+        "select id from guilds where code = $1 and deleted_at is null",
+    )
+    .bind(code.trim().to_ascii_lowercase())
+    .fetch_optional(&state.db_pool)
+    .await?
+    .ok_or_else(guild_not_found)?;
+    let guild = load_visible_guild(&state.db_pool, guild_id, context.user_id).await?;
+
+    Ok(json_response(
+        HttpResponse::Ok(),
+        refreshed_cookie,
+        GuildResponseDto {
+            guild: guild_row_to_dto(guild)?,
+        },
+    ))
+}
+
 pub async fn update_guild_response(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -122,7 +148,7 @@ pub async fn update_guild_response(
             faction = $5
         where id = $1
           and deleted_at is null
-        returning id, name, realm, region, faction, created_at, updated_at, deleted_at,
+        returning id, code, name, realm, region, faction, created_at, updated_at, deleted_at,
                   'admin'::text as membership_role, guild_game_versions(id) as game_versions
         "#,
     )
@@ -375,7 +401,7 @@ async fn load_visible_guild(
 ) -> Result<GuildRow, ApiError> {
     sqlx::query_as::<_, GuildRow>(
         r#"
-        select g.id, g.name, g.realm, g.region, g.faction,
+        select g.id, g.code, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role,
                guild_game_versions(g.id) as game_versions
         from guilds g
@@ -449,6 +475,7 @@ async fn require_membership(
 fn guild_row_to_dto(row: GuildRow) -> Result<GuildDto, ApiError> {
     Ok(GuildDto {
         id: row.id,
+        code: row.code,
         name: row.name,
         realm: row.realm,
         region: row.region,

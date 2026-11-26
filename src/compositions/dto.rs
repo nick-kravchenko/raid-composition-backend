@@ -34,6 +34,8 @@ pub struct CompositionsQuery {
 #[derive(Debug, Serialize)]
 pub struct CompositionDto {
     pub id: Uuid,
+    /// Number within the guild, for links.
+    pub number: i32,
     pub guild_id: Uuid,
     pub game_version: GameVersion,
     pub name: String,

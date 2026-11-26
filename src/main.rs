@@ -751,6 +751,77 @@ mod deploy_smoke_tests {
 
     #[actix_web::test]
     #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_short_links_resolve_for_members_only() {
+        let state = migrated_state().await;
+        let member = insert_user_with_session(&state).await;
+        let outsider = insert_user_with_session(&state).await;
+        let (guild_id, code): (Uuid, String) = sqlx::query_as(
+            "insert into guilds (name, realm, region, faction) values ('Short', 'smoke', 'eu', 'horde') returning id, code",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, guild_id, member.id, "raider").await;
+        let numbers: Vec<i32> = sqlx::query_scalar(
+            r#"
+            insert into compositions (guild_id, game_version, name, raid_size, raids, created_by_user_id)
+            select $1, 'classicann', 'Raid ' || n, 25, '[]'::jsonb, $2 from generate_series(1, 2) n
+            returning number
+            "#,
+        )
+        .bind(guild_id)
+        .bind(member.id)
+        .fetch_all(&state.db_pool)
+        .await
+        .expect("compositions should insert");
+        assert_eq!(numbers, [1, 2], "numbers count up within the guild");
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        let get = async |uri: String, cookie: &Cookie<'static>| {
+            let request = test::TestRequest::get()
+                .uri(&uri)
+                .cookie(cookie.clone())
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            let status = response.status();
+            let body = test::read_body(response).await;
+            (
+                status,
+                String::from_utf8(body.to_vec()).expect("utf-8 body"),
+            )
+        };
+
+        let by_code = format!("/api/v1/guilds/by-code/{}", code.to_uppercase());
+        let (status, body) = get(by_code.clone(), &member.cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&guild_id.to_string()) && body.contains(&code));
+        assert_eq!(
+            get(by_code, &outsider.cookie).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let by_number = format!("/api/v1/guilds/{guild_id}/compositions/by-number/2");
+        let (status, body) = get(by_number.clone(), &member.cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Raid 2") && body.contains("\"number\":2"));
+        assert_eq!(
+            get(by_number, &outsider.cookie).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(
+                format!("/api/v1/guilds/{guild_id}/compositions/by-number/9"),
+                &member.cookie
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
     async fn deploy_smoke_applicants_cannot_read_the_roster() {
         let state = migrated_state().await;
         let raider = insert_user_with_session(&state).await;
