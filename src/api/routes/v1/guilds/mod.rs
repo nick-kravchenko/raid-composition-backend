@@ -36,6 +36,7 @@ pub fn scope() -> Scope {
         .route("/by-code/{code}", web::get().to(by_code))
         .route("", web::get().to(list))
         .route("/{guild_id}", web::get().to(get))
+        .route("/{guild_id}/select", web::put().to(select))
         .route("/{guild_id}", web::patch().to(update))
         .route("/{guild_id}", web::delete().to(delete))
         .route("/{guild_id}/characters", web::get().to(characters_list))
@@ -83,6 +84,14 @@ async fn by_code(
     code: web::Path<String>,
 ) -> actix_web::Result<HttpResponse> {
     Ok(service::get_guild_by_code_response(state, req, code.into_inner()).await?)
+}
+
+async fn select(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    guild_id: web::Path<Uuid>,
+) -> actix_web::Result<HttpResponse> {
+    Ok(service::select_guild_response(state, req, guild_id.into_inner()).await?)
 }
 
 async fn get(

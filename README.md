@@ -283,6 +283,7 @@ Base path: `/api/v1`
 | `GET` | `/guilds/by-code/{code}` | Returns the guild a short link code names, for members only. Guild responses carry `code`; compositions carry `number`, unique within their guild and never reused. |
 | `GET` | `/guilds/{guild_id}/compositions/by-number/{number}` | Returns the composition a short link number names, for roster members. |
 | `GET` | `/guilds/{guild_id}` | Returns an active guild where the current user has membership. |
+| `PUT` | `/guilds/{guild_id}/select` | Keeps the guild with the account as the one the app shows; any member may pick it. `GET /auth/session` returns it as `user.selected_guild` (`id`, `code`) while the user is still a member. |
 | `PATCH` | `/guilds/{guild_id}` | Updates a guild. Requires guild admin membership. |
 | `DELETE` | `/guilds/{guild_id}` | Soft-deletes a guild. Requires guild admin membership. |
 | `GET` | `/guilds/{guild_id}/members` | Lists members for a guild where the current user has membership. |

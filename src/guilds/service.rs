@@ -122,6 +122,29 @@ pub async fn get_guild_by_code_response(
     ))
 }
 
+/// Keeps the guild with the account as the one the app shows. Any membership will do: applicants
+/// see their pending notice there.
+pub async fn select_guild_response(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    guild_id: Uuid,
+) -> Result<HttpResponse, ApiError> {
+    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
+    auth_service::validate_csrf_async(&state, &req, context.session_id).await?;
+    require_membership(&state.db_pool, guild_id, context.user_id).await?;
+    sqlx::query("update users set selected_guild_id = $2 where id = $1")
+        .bind(context.user_id)
+        .bind(guild_id)
+        .execute(&state.db_pool)
+        .await?;
+
+    let mut response = HttpResponse::NoContent();
+    if let Some(cookie) = refreshed_cookie {
+        response.cookie(cookie);
+    }
+    Ok(response.finish())
+}
+
 pub async fn update_guild_response(
     state: web::Data<AppState>,
     req: HttpRequest,

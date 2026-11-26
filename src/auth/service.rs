@@ -55,6 +55,15 @@ pub struct SafeUserDto {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
     pub discord: SafeDiscordUserDto,
+    /// The guild the app shows; only on the current-session response, and only while the user
+    /// is still a member of it.
+    pub selected_guild: Option<SelectedGuildDto>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct SelectedGuildDto {
+    pub id: Uuid,
+    pub code: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -353,8 +362,22 @@ pub async fn current_session_response(
     if let Some(cookie) = refreshed_cookie {
         response.cookie(cookie);
     }
+    let mut user = safe_user(&context);
+    user.selected_guild = sqlx::query_as::<_, SelectedGuildDto>(
+        r#"
+        select g.id, g.code
+        from users u
+        join guilds g on g.id = u.selected_guild_id and g.deleted_at is null
+        join guild_memberships gm
+          on gm.guild_id = g.id and gm.user_id = u.id and gm.deleted_at is null
+        where u.id = $1
+        "#,
+    )
+    .bind(context.user_id)
+    .fetch_optional(&state.db_pool)
+    .await?;
     Ok(response.json(AuthSessionResponseDto {
-        user: safe_user(&context),
+        user,
         session: safe_session_from_context(&context, true),
     }))
 }
@@ -1065,6 +1088,7 @@ fn safe_user(context: &AuthContext) -> SafeUserDto {
                 context.discriminator.as_deref(),
             ),
         },
+        selected_guild: None,
     }
 }
 

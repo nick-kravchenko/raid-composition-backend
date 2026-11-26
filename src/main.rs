@@ -751,6 +751,66 @@ mod deploy_smoke_tests {
 
     #[actix_web::test]
     #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_selected_guild_follows_the_account_and_membership() {
+        let state = migrated_state().await;
+        let member = insert_user_with_session(&state).await;
+        let (guild_id, code): (Uuid, String) = sqlx::query_as(
+            "insert into guilds (name, realm, region, faction) values ('Picked', 'smoke', 'eu', 'horde') returning id, code",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        let other_guild: Uuid = sqlx::query_scalar(
+            "insert into guilds (name, realm, region, faction) values ('Other', 'smoke', 'eu', 'horde') returning id",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, guild_id, member.id, "raider").await;
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        let select = async |guild: Uuid| {
+            let request = test::TestRequest::put()
+                .uri(&format!("/api/v1/guilds/{guild}/select"))
+                .cookie(member.cookie.clone())
+                .insert_header(("X-CSRF-Token", member.csrf.clone()))
+                .to_request();
+            test::call_service(&app, request).await.status()
+        };
+        let session = async || {
+            let request = test::TestRequest::get()
+                .uri("/api/v1/auth/session")
+                .cookie(member.cookie.clone())
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            let body: serde_json::Value = test::read_body_json(response).await;
+            body["user"]["selected_guild"].clone()
+        };
+
+        assert!(session().await.is_null(), "nothing is picked at first");
+        assert_eq!(select(guild_id).await, StatusCode::NO_CONTENT);
+        assert_eq!(session().await["code"], code.as_str());
+        assert_eq!(
+            select(other_guild).await,
+            StatusCode::NOT_FOUND,
+            "only a member can pick a guild"
+        );
+        assert_eq!(session().await["code"], code.as_str());
+
+        sqlx::query("update guild_memberships set deleted_at = now() where guild_id = $1")
+            .bind(guild_id)
+            .execute(&state.db_pool)
+            .await
+            .expect("membership should end");
+        assert!(
+            session().await.is_null(),
+            "a guild the user left is not shown"
+        );
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
     async fn deploy_smoke_short_links_resolve_for_members_only() {
         let state = migrated_state().await;
         let member = insert_user_with_session(&state).await;
