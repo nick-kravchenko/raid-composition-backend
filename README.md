@@ -283,8 +283,6 @@ Base path: `/api/v1`
 | `GET` | `/guilds/{guild_id}` | Returns an active guild where the current user has membership. |
 | `PATCH` | `/guilds/{guild_id}` | Updates a guild. Requires guild admin membership. |
 | `DELETE` | `/guilds/{guild_id}` | Soft-deletes a guild. Requires guild admin membership. |
-| `POST` | `/guilds/{guild_id}/invites` | Rotates and returns a guild invite code. Requires guild admin membership. |
-| `POST` | `/guild-invites/{invite_code}/accept` | Accepts an invite and adds the current user as an applicant. |
 | `GET` | `/guilds/{guild_id}/members` | Lists members for a guild where the current user has membership. |
 | `PATCH` | `/guilds/{guild_id}/members/{user_id}` | Promotes an applicant to raider or officer. Requires guild admin membership. |
 | `GET` | `/guilds/{guild_id}/rank-mappings` | Lists in-game ranks per game with their entered names and main/alt mapping. Requires guild management. |

@@ -76,25 +76,12 @@ pub struct GuildDto {
     pub realm: String,
     pub region: String,
     pub faction: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub invite_url: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub membership_role: GuildRole,
     /// Games this guild is imported for or has characters in.
     pub game_versions: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GuildInviteResponseDto {
-    pub invite: GuildInviteDto,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GuildInviteDto {
-    pub guild_id: Uuid,
-    pub code: String,
 }
 
 #[derive(Debug, Serialize)]

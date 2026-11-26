@@ -5,16 +5,13 @@ use uuid::Uuid;
 
 use crate::{
     api::error::ApiError,
-    auth::{crypto, discord::avatar_url, service as auth_service},
+    auth::{discord::avatar_url, service as auth_service},
     guilds::dto::{
-        GuildDto, GuildInviteDto, GuildInviteResponseDto, GuildMemberDiscordDto, GuildMemberDto,
-        GuildMembersResponseDto, GuildResponseDto, GuildRole, GuildsResponseDto,
-        UpdateGuildMemberRoleRequestDto, UpdateGuildRequestDto,
+        GuildDto, GuildMemberDiscordDto, GuildMemberDto, GuildMembersResponseDto, GuildResponseDto,
+        GuildRole, GuildsResponseDto, UpdateGuildMemberRoleRequestDto, UpdateGuildRequestDto,
     },
     state::AppState,
 };
-
-const INVITE_TOKEN_BYTES: usize = 24;
 
 #[derive(Debug, FromRow)]
 struct GuildRow {
@@ -48,16 +45,6 @@ struct GuildMemberRow {
     discord_discriminator: Option<String>,
 }
 
-#[derive(Debug, FromRow)]
-struct InviteGuildRow {
-    guild_id: Uuid,
-}
-
-#[derive(Debug, FromRow)]
-struct GuildInviteRow {
-    code: String,
-}
-
 pub async fn list_guilds_response(
     state: web::Data<AppState>,
     req: HttpRequest,
@@ -86,7 +73,7 @@ pub async fn list_guilds_response(
         GuildsResponseDto {
             guilds: guilds
                 .into_iter()
-                .map(|guild| guild_row_to_dto(guild, None))
+                .map(guild_row_to_dto)
                 .collect::<Result<Vec<_>, _>>()?,
         },
     ))
@@ -99,19 +86,12 @@ pub async fn get_guild_response(
 ) -> Result<HttpResponse, ApiError> {
     let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
     let guild = load_visible_guild(&state.db_pool, guild_id, context.user_id).await?;
-    let invite_url = active_invite_url_for_guild(
-        &state.db_pool,
-        guild_id,
-        &state.config.frontend.base_url,
-        &guild.membership_role,
-    )
-    .await?;
 
     Ok(json_response(
         HttpResponse::Ok(),
         refreshed_cookie,
         GuildResponseDto {
-            guild: guild_row_to_dto(guild, invite_url)?,
+            guild: guild_row_to_dto(guild)?,
         },
     ))
 }
@@ -159,7 +139,7 @@ pub async fn update_guild_response(
         HttpResponse::Ok(),
         refreshed_cookie,
         GuildResponseDto {
-            guild: guild_row_to_dto(guild, None)?,
+            guild: guild_row_to_dto(guild)?,
         },
     ))
 }
@@ -194,90 +174,6 @@ pub async fn delete_guild_response(
         response.cookie(cookie);
     }
     Ok(response.finish())
-}
-
-pub async fn create_invite_response(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    guild_id: Uuid,
-) -> Result<HttpResponse, ApiError> {
-    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
-    auth_service::validate_csrf_async(&state, &req, context.session_id).await?;
-    require_admin(&state.db_pool, guild_id, context.user_id).await?;
-
-    let code = create_invite(&state.db_pool, guild_id, context.user_id).await?;
-
-    Ok(json_response(
-        HttpResponse::Ok(),
-        refreshed_cookie,
-        GuildInviteResponseDto {
-            invite: GuildInviteDto { guild_id, code },
-        },
-    ))
-}
-
-pub async fn accept_invite_response(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    invite_code: String,
-) -> Result<HttpResponse, ApiError> {
-    let (context, refreshed_cookie) = auth_service::authenticate(&state, &req).await?;
-    auth_service::validate_csrf_async(&state, &req, context.session_id).await?;
-    let invite = sqlx::query_as::<_, InviteGuildRow>(
-        r#"
-        select gi.guild_id
-        from guild_invites gi
-        join guilds g on g.id = gi.guild_id
-        where gi.code = $1
-          and gi.revoked_at is null
-          and g.deleted_at is null
-        "#,
-    )
-    .bind(invite_code.trim())
-    .fetch_optional(&state.db_pool)
-    .await?
-    .ok_or_else(|| ApiError::not_found("guild.invite_not_found", "Guild invite was not found."))?;
-
-    let existing = sqlx::query_scalar::<_, Uuid>(
-        r#"
-        select id
-        from guild_memberships
-        where guild_id = $1
-          and user_id = $2
-          and deleted_at is null
-        "#,
-    )
-    .bind(invite.guild_id)
-    .bind(context.user_id)
-    .fetch_optional(&state.db_pool)
-    .await?;
-
-    if existing.is_some() {
-        return Err(ApiError::conflict(
-            "guild.already_member",
-            "User is already a guild member.",
-        ));
-    }
-
-    sqlx::query(
-        r#"
-        insert into guild_memberships (guild_id, user_id, role)
-        values ($1, $2, 'applicant')
-        "#,
-    )
-    .bind(invite.guild_id)
-    .bind(context.user_id)
-    .execute(&state.db_pool)
-    .await?;
-
-    let guild = load_visible_guild(&state.db_pool, invite.guild_id, context.user_id).await?;
-    Ok(json_response(
-        HttpResponse::Created(),
-        refreshed_cookie,
-        GuildResponseDto {
-            guild: guild_row_to_dto(guild, None)?,
-        },
-    ))
 }
 
 pub async fn list_members_response(
@@ -472,65 +368,6 @@ pub fn validate_guild_fields(
     Ok(())
 }
 
-async fn create_invite(pool: &PgPool, guild_id: Uuid, user_id: Uuid) -> Result<String, ApiError> {
-    let mut transaction = pool.begin().await?;
-    sqlx::query(
-        r#"
-        update guild_invites
-        set revoked_at = now()
-        where guild_id = $1
-          and revoked_at is null
-        "#,
-    )
-    .bind(guild_id)
-    .execute(&mut *transaction)
-    .await?;
-
-    let code = crypto::random_token(INVITE_TOKEN_BYTES);
-    sqlx::query(
-        r#"
-        insert into guild_invites (guild_id, code, created_by_user_id)
-        values ($1, $2, $3)
-        "#,
-    )
-    .bind(guild_id)
-    .bind(&code)
-    .bind(user_id)
-    .execute(&mut *transaction)
-    .await?;
-
-    transaction.commit().await?;
-    Ok(code)
-}
-
-async fn active_invite_url_for_guild(
-    pool: &PgPool,
-    guild_id: Uuid,
-    frontend_base_url: &str,
-    membership_role: &str,
-) -> Result<Option<String>, ApiError> {
-    let role = parse_role(membership_role)?;
-    if !matches!(role, GuildRole::Admin | GuildRole::Officer) {
-        return Ok(None);
-    }
-
-    let invite = sqlx::query_as::<_, GuildInviteRow>(
-        r#"
-        select code
-        from guild_invites
-        where guild_id = $1
-          and revoked_at is null
-        order by created_at desc
-        limit 1
-        "#,
-    )
-    .bind(guild_id)
-    .fetch_optional(pool)
-    .await?;
-
-    Ok(invite.and_then(|invite| invite_url_for_role(frontend_base_url, &invite.code, role)))
-}
-
 async fn load_visible_guild(
     pool: &PgPool,
     guild_id: Uuid,
@@ -609,14 +446,13 @@ async fn require_membership(
     parse_role(&membership.role)
 }
 
-fn guild_row_to_dto(row: GuildRow, invite_url: Option<String>) -> Result<GuildDto, ApiError> {
+fn guild_row_to_dto(row: GuildRow) -> Result<GuildDto, ApiError> {
     Ok(GuildDto {
         id: row.id,
         name: row.name,
         realm: row.realm,
         region: row.region,
         faction: row.faction,
-        invite_url,
         created_at: row.created_at,
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
@@ -646,22 +482,6 @@ fn member_row_to_dto(row: GuildMemberRow) -> Result<GuildMemberDto, ApiError> {
 
 fn parse_role(value: &str) -> Result<GuildRole, ApiError> {
     value.parse().map_err(|_| ApiError::internal())
-}
-
-fn invite_url_for_role(
-    frontend_base_url: &str,
-    invite_code: &str,
-    role: GuildRole,
-) -> Option<String> {
-    if !matches!(role, GuildRole::Admin | GuildRole::Officer) {
-        return None;
-    }
-
-    Some(format!(
-        "{}/guild-invites/{}",
-        frontend_base_url.trim_end_matches('/'),
-        invite_code
-    ))
 }
 
 fn guild_not_found() -> ApiError {
@@ -709,34 +529,6 @@ mod tests {
             validate_guild_fields("Raid Team", "Draenor", "eu", "neutral").expect_err("invalid");
 
         assert_eq!(error.code, "guild.validation_failed");
-    }
-
-    #[test]
-    fn invite_url_is_visible_to_admins_and_officers_only() {
-        assert_eq!(
-            invite_url_for_role("https://app.example", "invite-code", GuildRole::Admin),
-            Some("https://app.example/guild-invites/invite-code".to_string())
-        );
-        assert_eq!(
-            invite_url_for_role("https://app.example", "invite-code", GuildRole::Officer),
-            Some("https://app.example/guild-invites/invite-code".to_string())
-        );
-        assert_eq!(
-            invite_url_for_role("https://app.example", "invite-code", GuildRole::Raider),
-            None
-        );
-        assert_eq!(
-            invite_url_for_role("https://app.example", "invite-code", GuildRole::Applicant),
-            None
-        );
-    }
-
-    #[test]
-    fn invite_url_trims_frontend_base_url_trailing_slash() {
-        assert_eq!(
-            invite_url_for_role("https://app.example/", "invite-code", GuildRole::Admin),
-            Some("https://app.example/guild-invites/invite-code".to_string())
-        );
     }
 
     #[test]

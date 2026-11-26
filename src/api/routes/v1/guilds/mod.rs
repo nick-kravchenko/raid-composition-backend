@@ -57,7 +57,6 @@ pub fn scope() -> Scope {
             "/{guild_id}/compositions/{composition_id}",
             web::delete().to(compositions_delete),
         )
-        .route("/{guild_id}/invites", web::post().to(invites::create))
         .route("/{guild_id}/members", web::get().to(members::list))
         .route(
             "/{guild_id}/members/{user_id}",
@@ -67,10 +66,6 @@ pub fn scope() -> Scope {
             "/{guild_id}/members/{user_id}",
             web::delete().to(members::reject),
         )
-}
-
-pub fn invite_scope() -> Scope {
-    web::scope("/guild-invites").route("/{invite_code}/accept", web::post().to(invites::accept))
 }
 
 async fn list(state: web::Data<AppState>, req: HttpRequest) -> actix_web::Result<HttpResponse> {
@@ -201,5 +196,4 @@ async fn compositions_delete(
     Ok(compositions::delete_composition_response(state, req, guild_id, composition_id).await?)
 }
 
-mod invites;
 mod members;

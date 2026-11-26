@@ -5,7 +5,6 @@ pub fn scope() -> Scope {
         .service(auth::scope())
         .service(characters::scope())
         .service(guilds::scope())
-        .service(guilds::invite_scope())
         .service(health::scope())
 }
 
