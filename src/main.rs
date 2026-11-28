@@ -1547,7 +1547,7 @@ mod warcraftlogs_tests {
             client::{WarcraftLogsClient, build_basic_auth_value, extract_graphql_data},
             normalize::normalize_raid_logs,
             queries::{Metric, character_rankings_query},
-            raids::{raids_for, zone_ids},
+            raids::raids_for,
         },
     };
 
@@ -1570,29 +1570,34 @@ mod warcraftlogs_tests {
     }
 
     #[test]
-    fn warcraftlogs_rankings_query_asks_each_zone_once_by_metric() {
+    fn warcraftlogs_rankings_query_asks_each_raid_run_by_metric() {
         let (_, raids) = raids_for("classicann").unwrap();
-        let query = character_rankings_query(&zone_ids(raids), Metric::Hps);
-
-        assert_eq!(
-            query.matches("zoneRankings").count(),
-            1,
-            "BT and Hyjal share a zone"
+        let query = character_rankings_query(raids, Metric::Dps);
+        assert!(query.contains("bt_bosses: encounterRankings(encounterID: 50704, metric: dps)"));
+        assert!(
+            query.contains("bt_bosses_trash: encounterRankings(encounterID: 50704, metric: wdps)")
         );
-        assert!(query.contains("z1060: zoneRankings(zoneID: 1060, metric: hps)"));
+        assert!(
+            query.contains(
+                "hyjal_bosses_trash: encounterRankings(encounterID: 50705, metric: wdps)"
+            )
+        );
 
         let (_, raids) = raids_for("forever").unwrap();
-        let query = character_rankings_query(&zone_ids(raids), Metric::Dps);
-        for zone in [3001, 3002, 3003] {
-            assert!(query.contains(&format!(
-                "z{zone}: zoneRankings(zoneID: {zone}, metric: dps)"
-            )));
-        }
+        let query = character_rankings_query(raids, Metric::Hps);
+        assert_eq!(
+            query.matches("encounterRankings").count(),
+            1,
+            "only Onyxia is ranked yet"
+        );
+        assert!(
+            query.contains("onyxia_healing: encounterRankings(encounterID: 251084, metric: hps)")
+        );
     }
 
     #[actix_web::test]
     #[ignore = "requires real WCL credentials and external Warcraft Logs API access"]
-    async fn warcraftlogs_live_rankings_cover_black_temple_and_hyjal() {
+    async fn warcraftlogs_live_rankings_cover_full_black_temple_and_hyjal_runs() {
         dotenvy::dotenv().ok();
 
         let config = Config::from_env().expect("backend .env should include WCL credentials");
@@ -1608,7 +1613,7 @@ mod warcraftlogs_tests {
             .query_site::<serde_json::Value>(
                 site,
                 &token,
-                &character_rankings_query(&zone_ids(raids), Metric::Dps),
+                &character_rankings_query(raids, Metric::Dps),
                 json!({ "name": "Kravá", "serverSlug": "spineshatter", "serverRegion": "eu" }),
             )
             .await

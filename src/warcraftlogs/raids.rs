@@ -1,13 +1,12 @@
 //! The raids each game's character page ranks, and where Warcraft Logs keeps them.
 
-/// One raid on the character page: a Warcraft Logs zone, or the bosses of a zone it shares.
+/// One raid on the character page, ranked by Warcraft Logs as a whole run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Raid {
     pub key: &'static str,
     pub name: &'static str,
-    pub zone_id: u32,
-    /// The zone's bosses that belong to this raid; empty takes them all.
-    pub encounter_ids: &'static [i64],
+    /// The encounter that ranks a full run of the raid; none until Warcraft Logs has one.
+    pub encounter_id: Option<i64>,
 }
 
 /// Which Warcraft Logs site holds a game's logs.
@@ -19,42 +18,36 @@ pub enum Site {
     Main,
 }
 
-/// Black Temple and Mount Hyjal share the "BT / Hyjal" zone.
+/// The "BT / Hyjal Complete Raid" zone ranks each raid as one encounter.
 const TBC: &[Raid] = &[
     Raid {
         key: "bt",
         name: "Black Temple",
-        zone_id: 1060,
-        encounter_ids: &[
-            50601, 50602, 50603, 50604, 50605, 50606, 50607, 50608, 50609,
-        ],
+        encounter_id: Some(50704),
     },
     Raid {
         key: "hyjal",
         name: "Mount Hyjal",
-        zone_id: 1060,
-        encounter_ids: &[50618, 50619, 50620, 50621, 50622],
+        encounter_id: Some(50705),
     },
 ];
 
+/// Onyxia is a single boss. Hyjal Summit and Barrow Deeps have no ranked encounters yet.
 const FOREVER: &[Raid] = &[
     Raid {
         key: "onyxia",
         name: "Onyxia's Lair",
-        zone_id: 3001,
-        encounter_ids: &[],
+        encounter_id: Some(251084),
     },
     Raid {
         key: "hyjal",
         name: "Hyjal Summit",
-        zone_id: 3002,
-        encounter_ids: &[],
+        encounter_id: None,
     },
     Raid {
         key: "barrow",
         name: "Barrow Deeps",
-        zone_id: 3003,
-        encounter_ids: &[],
+        encounter_id: None,
     },
 ];
 
@@ -64,15 +57,4 @@ pub fn raids_for(game_version: &str) -> Option<(Site, &'static [Raid])> {
         "forever" => Some((Site::Main, FOREVER)),
         _ => None,
     }
-}
-
-/// Each zone once, in page order.
-pub fn zone_ids(raids: &[Raid]) -> Vec<u32> {
-    let mut zones = Vec::new();
-    for raid in raids {
-        if !zones.contains(&raid.zone_id) {
-            zones.push(raid.zone_id);
-        }
-    }
-    zones
 }

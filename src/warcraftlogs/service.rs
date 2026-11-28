@@ -17,9 +17,9 @@ use crate::{
         budget,
         client::{WarcraftLogsClient, WarcraftLogsError},
         dto::GuildMembersResponse,
-        normalize::{RaidLogs, normalize_raid_logs, same_character_name},
+        normalize::{LOGS_VERSION, RaidLogs, normalize_raid_logs, same_character_name},
         queries::{GUILD_MEMBERS, Metric, character_rankings_query},
-        raids::{Site, raids_for, zone_ids},
+        raids::{Site, raids_for},
     },
 };
 
@@ -140,7 +140,7 @@ async fn refresh_character_snapshot(
         &client,
         site,
         &token,
-        &character_rankings_query(&zone_ids(raids), metric),
+        &character_rankings_query(raids, metric),
         variables,
     )
     .await?;
@@ -287,8 +287,8 @@ async fn known_warcraftlogs_id(pool: &PgPool, character_id: Uuid) -> Result<Opti
     .flatten())
 }
 
-/// The character's logs or miss from within the refresh interval. Logs saved before they were
-/// split by raid do not count, so they are replaced at once.
+/// The character's logs or miss from within the refresh interval. Logs saved in an older shape
+/// do not count, so they are replaced at once.
 async fn recent_snapshot(
     state: &AppState,
     character_id: Uuid,
@@ -299,12 +299,13 @@ async fn recent_snapshot(
                median_performance_average, total_kills, fetched_at, error, partial
         from character_warcraftlogs_snapshots
         where character_id = $1
-          and (error is not null or rankings ? 'raids')
+          and (error is not null or (rankings ->> 'version')::int = $3)
           and fetched_at > now() - make_interval(mins => $2)
         "#,
     )
     .bind(character_id)
     .bind(i32::try_from(state.config.warcraftlogs.refresh_interval_minutes).unwrap_or(i32::MAX))
+    .bind(LOGS_VERSION as i32)
     .fetch_optional(&state.db_pool)
     .await?)
 }
