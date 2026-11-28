@@ -65,3 +65,87 @@ fn i32_at(value: &Value, path: &[&str]) -> Option<i32> {
 fn nested_value<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(value, |current, key| current.get(key))
 }
+
+/// The worn items from a Battle.net equipment response, as the character page shows them:
+/// slot, item, quality, the permanent enchant, socketed gems and the set pieces worn with it.
+pub fn normalize_equipment(raw: &Value) -> Value {
+    let items = raw
+        .get("equipped_items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let slot = item.pointer("/slot/type")?.as_str()?.to_ascii_lowercase();
+            let id = item.pointer("/item/id")?.as_i64()?;
+            let enchantments = item.get("enchantments").and_then(Value::as_array);
+            let enchant_id = enchantments.into_iter().flatten().find_map(|enchantment| {
+                (enchantment.pointer("/enchantment_slot/type")?.as_str()? == "PERMANENT")
+                    .then(|| enchantment.get("enchantment_id")?.as_i64())?
+            });
+            // Gems are the enchantments that come from a socketed item.
+            let gem_ids: Vec<i64> = enchantments
+                .into_iter()
+                .flatten()
+                .filter(|enchantment| {
+                    enchantment.pointer("/enchantment_slot/type").and_then(Value::as_str)
+                        != Some("PERMANENT")
+                })
+                .filter_map(|enchantment| enchantment.pointer("/source_item/id")?.as_i64())
+                .collect();
+            let set_item_ids: Vec<i64> = item
+                .pointer("/set/items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|piece| piece.get("is_equipped").and_then(Value::as_bool) == Some(true))
+                .filter_map(|piece| piece.pointer("/item/id")?.as_i64())
+                .collect();
+            Some(json!({
+                "slot": slot,
+                "id": id,
+                "name": item.get("name").and_then(Value::as_str),
+                "quality": item.pointer("/quality/type").and_then(Value::as_str).map(str::to_ascii_lowercase),
+                "item_level": item.pointer("/level/value").and_then(Value::as_i64),
+                "enchant_id": enchant_id,
+                "gem_ids": gem_ids,
+                "set_item_ids": set_item_ids,
+            }))
+        })
+        .collect::<Vec<_>>();
+    Value::Array(items)
+}
+
+#[cfg(test)]
+mod equipment_tests {
+    use serde_json::json;
+
+    use super::normalize_equipment;
+
+    #[test]
+    fn keeps_enchant_gems_and_worn_set_pieces() {
+        let raw = json!({ "equipped_items": [{
+            "slot": { "type": "HEAD" },
+            "item": { "id": 30972 },
+            "name": "Onslaught Battle-Helm",
+            "quality": { "type": "EPIC" },
+            "enchantments": [
+                { "enchantment_id": 3003, "enchantment_slot": { "id": 0, "type": "PERMANENT" },
+                  "source_item": { "id": 29192 } },
+                { "enchantment_id": 3154, "enchantment_slot": { "id": 2 }, "source_item": { "id": 32409 } },
+                { "enchantment_id": 2927, "enchantment_slot": { "id": 5 } }
+            ],
+            "set": { "items": [
+                { "item": { "id": 30972 }, "is_equipped": true },
+                { "item": { "id": 30969 }, "is_equipped": false }
+            ] }
+        }, { "slot": { "type": "SHIRT" } }] });
+
+        assert_eq!(
+            normalize_equipment(&raw),
+            json!([{
+                "slot": "head", "id": 30972, "name": "Onslaught Battle-Helm", "quality": "epic",
+                "item_level": null, "enchant_id": 3003, "gem_ids": [32409], "set_item_ids": [30972]
+            }])
+        );
+    }
+}

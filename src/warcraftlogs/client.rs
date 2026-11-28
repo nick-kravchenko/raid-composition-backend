@@ -1,11 +1,16 @@
-use std::{error::Error, fmt};
+use std::{
+    error::Error,
+    fmt,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use base64::{Engine as _, engine::general_purpose};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::config::WarcraftLogsConfig;
+use crate::{config::WarcraftLogsConfig, warcraftlogs::raids::Site};
 
 #[derive(Debug)]
 pub enum WarcraftLogsError {
@@ -47,6 +52,8 @@ impl From<serde_json::Error> for WarcraftLogsError {
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +66,17 @@ struct GraphqlResponse<T> {
     data: Option<T>,
     errors: Option<Vec<GraphqlError>>,
 }
+
+struct CachedToken {
+    token: String,
+    expires_at: Instant,
+}
+
+/// Client tokens last about a year; one is fetched once and reused until shortly before it ends,
+/// so refreshes spend no calls on tokens.
+static ACCESS_TOKEN: Mutex<Option<CachedToken>> = Mutex::new(None);
+const TOKEN_MARGIN_SECONDS: u64 = 3600;
+const TOKEN_DEFAULT_LIFETIME_SECONDS: u64 = 24 * 3600;
 
 pub struct WarcraftLogsClient<'a> {
     http_client: &'a Client,
@@ -73,7 +91,19 @@ impl<'a> WarcraftLogsClient<'a> {
         }
     }
 
+    /// The cached token, if one is still good; `access_token` fetches one otherwise.
+    pub fn cached_token() -> Option<String> {
+        let cached = ACCESS_TOKEN.lock().unwrap_or_else(PoisonError::into_inner);
+        cached
+            .as_ref()
+            .filter(|token| token.expires_at > Instant::now())
+            .map(|token| token.token.clone())
+    }
+
     pub async fn access_token(&self) -> Result<String, WarcraftLogsError> {
+        if let Some(token) = Self::cached_token() {
+            return Ok(token);
+        }
         let response = self
             .http_client
             .post(&self.config.oauth_token_url)
@@ -97,11 +127,21 @@ impl<'a> WarcraftLogsClient<'a> {
         }
 
         let token = response.json::<TokenResponse>().await?;
+        let lifetime = token
+            .expires_in
+            .unwrap_or(TOKEN_DEFAULT_LIFETIME_SECONDS)
+            .saturating_sub(TOKEN_MARGIN_SECONDS)
+            .max(60);
+        *ACCESS_TOKEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(CachedToken {
+            token: token.access_token.clone(),
+            expires_at: Instant::now() + Duration::from_secs(lifetime),
+        });
         Ok(token.access_token)
     }
 
-    pub async fn query<T>(
+    pub async fn query_site<T>(
         &self,
+        site: Site,
         token: &str,
         query: &str,
         variables: Value,
@@ -109,9 +149,13 @@ impl<'a> WarcraftLogsClient<'a> {
     where
         T: DeserializeOwned,
     {
+        let endpoint = match site {
+            Site::Fresh => &self.config.endpoint,
+            Site::Main => &self.config.forever_endpoint,
+        };
         let response = self
             .http_client
-            .post(&self.config.endpoint)
+            .post(endpoint)
             .bearer_auth(token)
             .json(&json!({
                 "query": query,

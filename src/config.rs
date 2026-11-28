@@ -75,10 +75,15 @@ pub struct WarcraftLogsConfig {
     pub client_id: String,
     pub client_secret: String,
     pub oauth_token_url: String,
+    /// The Fresh (TBC Anniversary) site's API.
     pub endpoint: String,
-    pub zone_id: Option<u32>,
-    pub skip_gear: bool,
+    /// The main site's API, which serves WoW Forever.
+    pub forever_endpoint: String,
     pub api_delay_ms: u64,
+    /// Calls to Warcraft Logs allowed per clock hour, across the whole app.
+    pub max_calls_per_hour: u64,
+    /// How long a character's logs are kept before Warcraft Logs is asked again.
+    pub refresh_interval_minutes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -195,9 +200,14 @@ impl Config {
                     "WCL_ENDPOINT",
                     "https://fresh.warcraftlogs.com/api/v2/client",
                 )?,
-                zone_id: optional_u32(&get, "WCL_ZONE_ID")?,
-                skip_gear: optional_bool(&get, "WCL_SKIP_GEAR", false)?,
+                forever_endpoint: optional_url(
+                    &get,
+                    "WCL_FOREVER_ENDPOINT",
+                    "https://www.warcraftlogs.com/api/v2/client",
+                )?,
                 api_delay_ms: optional_u64(&get, "WCL_API_DELAY_MS", 300)?,
+                max_calls_per_hour: optional_u64(&get, "WCL_MAX_CALLS_PER_HOUR", 120)?,
+                refresh_interval_minutes: optional_u64(&get, "WCL_REFRESH_INTERVAL_MINUTES", 360)?,
             },
             battlenet: BattleNetConfig {
                 client_id: required_string(&get, "BNET_CLIENT_ID")?,
@@ -406,20 +416,6 @@ fn validate_url(name: &'static str, value: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn optional_u32<F>(get: &F, name: &'static str) -> Result<Option<u32>, ConfigError>
-where
-    F: Fn(&'static str) -> Option<String>,
-{
-    match get(name) {
-        Some(value) if value.trim().is_empty() => Ok(None),
-        Some(value) => value
-            .parse::<u32>()
-            .map(Some)
-            .map_err(|_| ConfigError::InvalidUnsignedInteger { name, value }),
-        None => Ok(None),
-    }
-}
-
 fn optional_u64<F>(get: &F, name: &'static str, default: u64) -> Result<u64, ConfigError>
 where
     F: Fn(&'static str) -> Option<String>,
@@ -567,9 +563,13 @@ mod tests {
             config.warcraftlogs.endpoint,
             "https://fresh.warcraftlogs.com/api/v2/client"
         );
-        assert_eq!(config.warcraftlogs.zone_id, None);
-        assert!(!config.warcraftlogs.skip_gear);
+        assert_eq!(
+            config.warcraftlogs.forever_endpoint,
+            "https://www.warcraftlogs.com/api/v2/client"
+        );
         assert_eq!(config.warcraftlogs.api_delay_ms, 300);
+        assert_eq!(config.warcraftlogs.max_calls_per_hour, 120);
+        assert_eq!(config.warcraftlogs.refresh_interval_minutes, 360);
         assert_eq!(config.battlenet.client_id, "bnet-client");
         assert_eq!(config.battlenet.client_secret, "bnet-secret");
         assert_eq!(config.battlenet.sync_interval_seconds, 21600);
@@ -614,8 +614,10 @@ mod tests {
     #[test]
     fn loads_optional_warcraftlogs_values() {
         let mut env = valid_env();
-        env.insert("WCL_ZONE_ID", "1012".to_string());
-        env.insert("WCL_SKIP_GEAR", "true".to_string());
+        env.insert(
+            "WCL_FOREVER_ENDPOINT",
+            "https://forever.example.test/graphql".to_string(),
+        );
         env.insert("WCL_API_DELAY_MS", "750".to_string());
         env.insert("WCL_ENDPOINT", "https://example.test/graphql".to_string());
         env.insert(
@@ -625,24 +627,16 @@ mod tests {
 
         let config = config_from(&env).expect("config should load");
 
-        assert_eq!(config.warcraftlogs.zone_id, Some(1012));
-        assert!(config.warcraftlogs.skip_gear);
+        assert_eq!(
+            config.warcraftlogs.forever_endpoint,
+            "https://forever.example.test/graphql"
+        );
         assert_eq!(config.warcraftlogs.api_delay_ms, 750);
         assert_eq!(config.warcraftlogs.endpoint, "https://example.test/graphql");
         assert_eq!(
             config.warcraftlogs.oauth_token_url,
             "https://example.test/oauth/token"
         );
-    }
-
-    #[test]
-    fn empty_optional_warcraftlogs_zone_id_is_unset() {
-        let mut env = valid_env();
-        env.insert("WCL_ZONE_ID", String::new());
-
-        let config = config_from(&env).expect("config should load");
-
-        assert_eq!(config.warcraftlogs.zone_id, None);
     }
 
     #[test]

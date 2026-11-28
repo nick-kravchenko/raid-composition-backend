@@ -26,6 +26,7 @@ struct GuildRow {
     deleted_at: Option<DateTime<Utc>>,
     membership_role: String,
     game_versions: Vec<String>,
+    warcraftlogs_guild_id: Option<i64>,
 }
 
 #[derive(Debug, FromRow)]
@@ -55,7 +56,7 @@ pub async fn list_guilds_response(
         r#"
         select g.id, g.code, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role,
-               guild_game_versions(g.id) as game_versions
+               guild_game_versions(g.id) as game_versions, g.warcraftlogs_guild_id
         from guilds g
         join guild_memberships gm on gm.guild_id = g.id
         where gm.user_id = $1
@@ -161,6 +162,16 @@ pub async fn update_guild_response(
     let region = payload.region.as_deref().unwrap_or(&current.region);
     let faction = payload.faction.as_deref().unwrap_or(&current.faction);
     validate_guild_fields(name, realm, region, faction)?;
+    let warcraftlogs_guild_id = match payload.warcraftlogs_url.as_deref().map(str::trim) {
+        None => current.warcraftlogs_guild_id,
+        Some("") => None,
+        Some(url) => Some(parse_warcraftlogs_guild_id(url).ok_or_else(|| {
+            ApiError::bad_request(
+                "guilds.invalid_warcraftlogs_url",
+                "Paste a Warcraft Logs guild link, such as https://www.warcraftlogs.com/guild/id/123.",
+            )
+        })?),
+    };
 
     let guild = sqlx::query_as::<_, GuildRow>(
         r#"
@@ -168,11 +179,12 @@ pub async fn update_guild_response(
         set name = $2,
             realm = $3,
             region = $4,
-            faction = $5
+            faction = $5,
+            warcraftlogs_guild_id = $6
         where id = $1
           and deleted_at is null
         returning id, code, name, realm, region, faction, created_at, updated_at, deleted_at,
-                  'admin'::text as membership_role, guild_game_versions(id) as game_versions
+                  'admin'::text as membership_role, guild_game_versions(id) as game_versions, warcraftlogs_guild_id
         "#,
     )
     .bind(guild_id)
@@ -180,6 +192,7 @@ pub async fn update_guild_response(
     .bind(realm.trim())
     .bind(region.trim().to_ascii_lowercase())
     .bind(faction.trim().to_ascii_lowercase())
+    .bind(warcraftlogs_guild_id)
     .fetch_optional(&state.db_pool)
     .await?
     .ok_or_else(guild_not_found)?;
@@ -426,7 +439,7 @@ async fn load_visible_guild(
         r#"
         select g.id, g.code, g.name, g.realm, g.region, g.faction,
                g.created_at, g.updated_at, g.deleted_at, gm.role as membership_role,
-               guild_game_versions(g.id) as game_versions
+               guild_game_versions(g.id) as game_versions, g.warcraftlogs_guild_id
         from guilds g
         join guild_memberships gm on gm.guild_id = g.id
         where g.id = $1
@@ -508,6 +521,7 @@ fn guild_row_to_dto(row: GuildRow) -> Result<GuildDto, ApiError> {
         deleted_at: row.deleted_at,
         membership_role: parse_role(&row.membership_role)?,
         game_versions: row.game_versions,
+        warcraftlogs_guild_id: row.warcraftlogs_guild_id,
     })
 }
 
@@ -604,5 +618,35 @@ mod tests {
             dto.discord.avatar_url,
             "https://cdn.discordapp.com/avatars/123456789/avatar_hash.png?size=128"
         );
+    }
+}
+
+/// The guild id in a Warcraft Logs guild link, on any of its sites: `.../guild/id/123`.
+pub fn parse_warcraftlogs_guild_id(url: &str) -> Option<i64> {
+    let rest = url.split_once("warcraftlogs.com/guild/id/")?.1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|id| *id > 0)
+}
+
+#[cfg(test)]
+mod warcraftlogs_link_tests {
+    use super::parse_warcraftlogs_guild_id;
+
+    #[test]
+    fn reads_the_guild_id_from_links_on_any_site() {
+        for url in [
+            "https://www.warcraftlogs.com/guild/id/834183",
+            "https://forever.warcraftlogs.com/guild/id/834183?zone=3003",
+            "fresh.warcraftlogs.com/guild/id/834183/",
+        ] {
+            assert_eq!(parse_warcraftlogs_guild_id(url), Some(834183), "{url}");
+        }
+        for url in [
+            "https://www.warcraftlogs.com/guild/eu/pvp/izhachok",
+            "https://example.com/guild/id/1",
+            "https://www.warcraftlogs.com/guild/id/abc",
+        ] {
+            assert_eq!(parse_warcraftlogs_guild_id(url), None, "{url}");
+        }
     }
 }

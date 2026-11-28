@@ -233,6 +233,21 @@ impl<'a> BattleNetClient<'a> {
             .await
     }
 
+    pub async fn character_equipment_for_game(
+        &self,
+        token: &str,
+        region: &str,
+        game: &str,
+        realm: &str,
+        name: &str,
+    ) -> Result<Option<Value>, BattleNetError> {
+        self.get_json_or_none(
+            token,
+            &build_character_equipment_url(region, game, realm, name),
+        )
+        .await
+    }
+
     pub async fn access_token(&self, region: &str) -> Result<String, BattleNetError> {
         let key = (
             region.trim().to_ascii_lowercase(),
@@ -364,6 +379,17 @@ pub fn build_character_media_url(
     format!(
         "https://{region}.api.blizzard.com/profile/wow/character/{path}/character-media?namespace={namespace}&locale=en_US"
     )
+}
+
+pub fn build_character_equipment_url(
+    region: &str,
+    game_version: &str,
+    realm_slug: &str,
+    character_name: &str,
+) -> String {
+    let profile = build_character_url(region, game_version, realm_slug, character_name);
+    let (path, query) = profile.split_once('?').unwrap_or((&profile, ""));
+    format!("{path}/equipment?{query}")
 }
 
 pub fn build_specializations_url(

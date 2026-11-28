@@ -1,96 +1,61 @@
-pub const GET_CHARACTER_RANKINGS: &str = r#"
-  query GetCharacterRankings(
-    $name: String!
-    $serverSlug: String!
-    $serverRegion: String!
-    $zoneID: Int
-  ) {
-    characterData {
-      character(
-        name: $name
-        serverSlug: $serverSlug
-        serverRegion: $serverRegion
-      ) {
+/// Rankings for the given zones in one request, each zone under the alias `z<zone id>`.
+/// The character is found by its Warcraft Logs id when known, otherwise by name and realm.
+pub fn character_rankings_query(zone_ids: &[u32], metric: Metric) -> String {
+    let zones = zone_ids
+        .iter()
+        .map(|zone| {
+            format!(
+                "z{zone}: zoneRankings(zoneID: {zone}, metric: {})",
+                metric.as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n        ");
+    format!(
+        r#"query CharacterRankings($id: Int, $name: String, $serverSlug: String, $serverRegion: String) {{
+  characterData {{
+    character(id: $id, name: $name, serverSlug: $serverSlug, serverRegion: $serverRegion) {{
         id
-        name
-        classID
-        server {
-          name
-          slug
-          region {
-            name
-            slug
-          }
-        }
-        zoneRankings(zoneID: $zoneID)
-      }
-    }
-  }
-"#;
+        {zones}
+    }}
+  }}
+}}"#
+    )
+}
 
-pub const GET_CHARACTER_RECENT_REPORT: &str = r#"
-  query GetCharacterRecentReport(
-    $name: String!
-    $serverSlug: String!
-    $serverRegion: String!
-  ) {
-    characterData {
-      character(
-        name: $name
-        serverSlug: $serverSlug
-        serverRegion: $serverRegion
-      ) {
-        recentReports(limit: 1) {
-          data {
-            code
-            startTime
-            fights(killType: Kills) {
-              id
-              name
-              encounterID
-            }
-          }
+pub const GUILD_MEMBERS: &str = r#"
+  query GuildMembers($id: Int!, $page: Int!) {
+    guildData {
+      guild(id: $id) {
+        members(limit: 100, page: $page) {
+          has_more_pages
+          data { id name }
         }
       }
     }
   }
 "#;
 
-pub const GET_REPORT_MASTER_DATA: &str = r#"
-  query GetReportMasterData($reportCode: String!) {
-    reportData {
-      report(code: $reportCode) {
-        masterData(translate: true) {
-          actors {
-            id
-            name
-            type
-            subType
-          }
-        }
-      }
-    }
-  }
-"#;
+/// Damage for everyone but healers, whom Warcraft Logs ranks by healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metric {
+    Dps,
+    Hps,
+}
 
-pub const GET_REPORT_COMBATANT_INFO: &str = r#"
-  query GetReportCombatantInfo(
-    $reportCode: String!
-    $fightID: Int!
-    $sourceID: Int!
-  ) {
-    reportData {
-      report(code: $reportCode) {
-        events(
-          dataType: CombatantInfo
-          fightIDs: [$fightID]
-          sourceID: $sourceID
-          limit: 1
-          translate: true
-        ) {
-          data
+impl Metric {
+    pub fn for_role(role: &str) -> Self {
+        if matches!(role, "heal" | "healer") {
+            Self::Hps
+        } else {
+            Self::Dps
         }
-      }
     }
-  }
-"#;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dps => "dps",
+            Self::Hps => "hps",
+        }
+    }
+}

@@ -57,6 +57,8 @@ pub struct UpdateGuildRequestDto {
     pub realm: Option<String>,
     pub region: Option<String>,
     pub faction: Option<String>,
+    /// A Warcraft Logs guild link; empty clears it.
+    pub warcraftlogs_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +86,8 @@ pub struct GuildDto {
     pub membership_role: GuildRole,
     /// Games this guild is imported for or has characters in.
     pub game_versions: Vec<String>,
+    /// The guild on Warcraft Logs, for finding Forever characters there.
+    pub warcraftlogs_guild_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]

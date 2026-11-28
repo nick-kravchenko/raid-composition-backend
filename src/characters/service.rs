@@ -62,6 +62,7 @@ struct CharacterRow {
     battlenet_equipped_item_level: Option<i32>,
     battlenet_avatar_url: Option<String>,
     battlenet_main_raw_url: Option<String>,
+    battlenet_equipment: Option<Value>,
     battlenet_fetched_at: Option<DateTime<Utc>>,
     battlenet_error: Option<String>,
     battlenet_created_at: Option<DateTime<Utc>>,
@@ -91,10 +92,15 @@ const CHARACTER_JOINS: &str = r#"
 #[derive(Debug, FromRow)]
 pub(crate) struct RefreshableCharacter {
     pub id: Uuid,
+    /// The name providers look the character up by: Battle.net's slug on Forever.
     pub name: String,
+    /// The name as the roster shows it.
+    pub display_name: String,
     pub region: String,
     pub server: String,
     pub game_version: String,
+    pub role: String,
+    pub guild_id: Option<Uuid>,
 }
 
 pub async fn list_guild_characters_response(
@@ -189,46 +195,38 @@ pub(crate) async fn fetch_character_dto(
 
 /// Provider refreshes run for the owner or a guild admin or officer. Forever has no confirmed API
 /// support yet, so its characters are maintained by hand.
+/// A character whose Battle.net or Warcraft Logs data the user may refresh: their own, or any in
+/// a guild they belong to past the applicant stage. The data is public, so viewing the page is
+/// reason enough to bring it up to date.
 pub(crate) async fn load_refreshable_character(
     pool: &PgPool,
     user_id: Uuid,
     character_id: Uuid,
 ) -> Result<RefreshableCharacter, ApiError> {
-    load_provider_character(pool, user_id, character_id, false).await
-}
-
-pub(crate) async fn load_battlenet_refreshable_character(
-    pool: &PgPool,
-    user_id: Uuid,
-    character_id: Uuid,
-) -> Result<RefreshableCharacter, ApiError> {
-    load_provider_character(pool, user_id, character_id, true).await
-}
-
-async fn load_provider_character(
-    pool: &PgPool,
-    user_id: Uuid,
-    character_id: Uuid,
-    allow_forever: bool,
-) -> Result<RefreshableCharacter, ApiError> {
     sqlx::query_as::<_, RefreshableCharacter>(
         r#"
-        select c.id, case when c.game_version='forever' then coalesce((select bi.slug from bnet_character_identities bi where bi.character_id=c.id), replace(lower(c.name), ' ', '-')) else c.name end as name, c.region, coalesce(c.server, '') as server, c.game_version
+        select c.id,
+               case when c.game_version = 'forever'
+                    then coalesce((select bi.slug from bnet_character_identities bi where bi.character_id = c.id),
+                                  replace(lower(c.name), ' ', '-'))
+                    else c.name end as name,
+               c.name as display_name,
+               c.region, coalesce(c.server, '') as server, c.game_version, c.role, c.guild_id
         from characters c
         where c.id = $1
-          and (c.game_version = 'classicann' or ($3 and c.game_version = 'forever'))
+          and c.game_version in ('classicann', 'forever')
           and (c.game_version = 'forever' or c.server is not null)
           and c.deleted_at is null
           and (
             c.user_id = $2
             or exists (
                 select 1
-                from guild_memberships manager
-                join guilds g on g.id = manager.guild_id
-                where manager.guild_id = c.guild_id
-                  and manager.user_id = $2
-                  and manager.role in ('admin', 'officer')
-                  and manager.deleted_at is null
+                from guild_memberships member
+                join guilds g on g.id = member.guild_id
+                where member.guild_id = c.guild_id
+                  and member.user_id = $2
+                  and member.role <> 'applicant'
+                  and member.deleted_at is null
                   and g.deleted_at is null
             )
           )
@@ -236,7 +234,6 @@ async fn load_provider_character(
     )
     .bind(character_id)
     .bind(user_id)
-    .bind(allow_forever)
     .fetch_optional(pool)
     .await?
     .ok_or_else(character_not_found)
@@ -333,6 +330,7 @@ fn select_character_columns() -> &'static str {
         b.equipped_item_level as battlenet_equipped_item_level,
         b.avatar_url as battlenet_avatar_url,
         b.main_raw_url as battlenet_main_raw_url,
+        b.equipment as battlenet_equipment,
         b.fetched_at as battlenet_fetched_at,
         b.error as battlenet_error,
         b.created_at as battlenet_created_at,
@@ -416,6 +414,7 @@ fn battlenet_snapshot_to_dto(
         equipped_item_level: row.battlenet_equipped_item_level,
         avatar_url: row.battlenet_avatar_url.clone(),
         main_raw_url: row.battlenet_main_raw_url.clone(),
+        equipment: row.battlenet_equipment.clone(),
         fetched_at: row.battlenet_fetched_at,
         error: row.battlenet_error.clone(),
         created_at: row.battlenet_created_at.ok_or_else(ApiError::internal)?,

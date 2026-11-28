@@ -159,6 +159,8 @@ pub struct CharacterBattleNetSnapshotDto {
     pub equipped_item_level: Option<i32>,
     pub avatar_url: Option<String>,
     pub main_raw_url: Option<String>,
+    /// Worn items, as `battlenet::normalize::normalize_equipment` writes them.
+    pub equipment: Option<Value>,
     pub fetched_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,

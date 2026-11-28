@@ -11,9 +11,9 @@ use crate::{
     battlenet::{
         client::{BattleNetClient, BattleNetError},
         dto::BattleNetCharacterSummary,
-        normalize::normalize_character,
+        normalize::{normalize_character, normalize_equipment},
     },
-    characters::service::load_battlenet_refreshable_character,
+    characters::service::load_refreshable_character,
     state::AppState,
 };
 
@@ -34,6 +34,7 @@ struct SnapshotRow {
     equipped_item_level: Option<i32>,
     avatar_url: Option<String>,
     main_raw_url: Option<String>,
+    equipment: Option<Value>,
     fetched_at: Option<DateTime<Utc>>,
     error: Option<String>,
 }
@@ -55,6 +56,7 @@ pub struct SnapshotDraft {
     pub equipped_item_level: Option<i32>,
     pub avatar_url: Option<String>,
     pub main_raw_url: Option<String>,
+    pub equipment: Option<Value>,
     pub error: Option<String>,
     pub raw: Value,
 }
@@ -81,6 +83,7 @@ pub struct BattleNetSnapshotDto {
     pub equipped_item_level: Option<i32>,
     pub avatar_url: Option<String>,
     pub main_raw_url: Option<String>,
+    pub equipment: Option<Value>,
     pub fetched_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
 }
@@ -109,8 +112,25 @@ async fn refresh_character_snapshot(
     user_id: Uuid,
     character_id: Uuid,
 ) -> Result<SnapshotRow, ApiError> {
-    let character =
-        load_battlenet_refreshable_character(&state.db_pool, user_id, character_id).await?;
+    let character = load_refreshable_character(&state.db_pool, user_id, character_id).await?;
+    // A page that opens moments after another refreshed it reuses that data.
+    if let Some(recent) = sqlx::query_as::<_, SnapshotRow>(
+        r#"
+        select character_id, battlenet_character_id, race_id, race_name, class_id, class_name,
+               gender, faction, level, active_spec_id, active_spec_name, average_item_level,
+               equipped_item_level, avatar_url, main_raw_url, equipment, fetched_at, error
+        from character_battlenet_snapshots
+        where character_id = $1
+          and error is null
+          and fetched_at > now() - interval '2 minutes'
+        "#,
+    )
+    .bind(character.id)
+    .fetch_optional(&state.db_pool)
+    .await?
+    {
+        return Ok(recent);
+    }
     let client = BattleNetClient::new(&state.http_client, &state.config.battlenet);
     let realm_slug = character.server.trim().to_ascii_lowercase();
     let region = character.region.trim().to_ascii_lowercase();
@@ -150,12 +170,31 @@ async fn refresh_character_snapshot(
         )
         .await
         .map_err(battlenet_bad_gateway)?;
+    let equipment = client
+        .character_equipment_for_game(
+            &token,
+            &region,
+            &character.game_version,
+            &realm_slug,
+            &character.name,
+        )
+        .await
+        .map_err(battlenet_bad_gateway)?;
     let summary = normalize_character(&profile, media.as_ref(), &realm_slug, &region);
+    let equipment = equipment.as_ref().map(normalize_equipment);
 
-    upsert_snapshot(&state.db_pool, build_snapshot(character.id, summary)).await
+    upsert_snapshot(
+        &state.db_pool,
+        build_snapshot(character.id, summary, equipment),
+    )
+    .await
 }
 
-pub fn build_snapshot(character_id: Uuid, summary: BattleNetCharacterSummary) -> SnapshotDraft {
+pub fn build_snapshot(
+    character_id: Uuid,
+    summary: BattleNetCharacterSummary,
+    equipment: Option<Value>,
+) -> SnapshotDraft {
     SnapshotDraft {
         character_id,
         battlenet_character_id: summary.battlenet_character_id,
@@ -172,6 +211,7 @@ pub fn build_snapshot(character_id: Uuid, summary: BattleNetCharacterSummary) ->
         equipped_item_level: summary.equipped_item_level,
         avatar_url: summary.avatar_url,
         main_raw_url: summary.main_raw_url,
+        equipment,
         error: None,
         raw: summary.raw,
     }
@@ -200,6 +240,7 @@ pub fn build_error_snapshot(
         equipped_item_level: None,
         avatar_url: None,
         main_raw_url: None,
+        equipment: None,
         error: Some(error.to_string()),
         raw: json!({
             "characterName": character_name,
@@ -232,11 +273,12 @@ async fn upsert_snapshot(
             equipped_item_level,
             avatar_url,
             main_raw_url,
+            equipment,
             fetched_at,
             error,
             raw
         )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), $16, $17)
+        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $18, now(), $16, $17)
         on conflict (character_id) do update
         set battlenet_character_id = excluded.battlenet_character_id,
             race_id = excluded.race_id,
@@ -252,6 +294,7 @@ async fn upsert_snapshot(
             equipped_item_level = excluded.equipped_item_level,
             avatar_url = excluded.avatar_url,
             main_raw_url = excluded.main_raw_url,
+            equipment = excluded.equipment,
             fetched_at = excluded.fetched_at,
             error = excluded.error,
             raw = excluded.raw
@@ -270,6 +313,7 @@ async fn upsert_snapshot(
                   equipped_item_level,
                   avatar_url,
                   main_raw_url,
+                  equipment,
                   fetched_at,
                   error
         "#,
@@ -291,6 +335,7 @@ async fn upsert_snapshot(
     .bind(snapshot.main_raw_url)
     .bind(snapshot.error)
     .bind(snapshot.raw)
+    .bind(snapshot.equipment)
     .fetch_one(db_pool)
     .await
     .map_err(ApiError::from)
@@ -313,6 +358,7 @@ fn snapshot_row_to_dto(row: SnapshotRow) -> BattleNetSnapshotDto {
         equipped_item_level: row.equipped_item_level,
         avatar_url: row.avatar_url,
         main_raw_url: row.main_raw_url,
+        equipment: row.equipment,
         fetched_at: row.fetched_at,
         error: row.error,
     }

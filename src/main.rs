@@ -68,8 +68,10 @@ async fn main() -> std::io::Result<()> {
         config.warcraftlogs.oauth_token_url
     );
     println!("WCL Endpoint: {}", config.warcraftlogs.endpoint);
-    println!("WCL Zone ID: {:?}", config.warcraftlogs.zone_id);
-    println!("WCL Skip Gear: {}", config.warcraftlogs.skip_gear);
+    println!(
+        "WCL Forever Endpoint: {}",
+        config.warcraftlogs.forever_endpoint
+    );
     println!("WCL API Delay Ms: {}", config.warcraftlogs.api_delay_ms);
     println!("Battle.net Client ID: {}", config.battlenet.client_id);
     println!(
@@ -811,6 +813,108 @@ mod deploy_smoke_tests {
 
     #[actix_web::test]
     #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_warcraft_logs_calls_stay_within_the_hourly_allowance() {
+        use crate::warcraftlogs::budget;
+
+        let shared = migrated_state().await;
+        let mut config = shared.config.clone();
+        config.warcraftlogs.max_calls_per_hour = 2;
+        let state = AppState {
+            config,
+            db_pool: shared.db_pool.clone(),
+            redis_client: shared.redis_client.clone(),
+            http_client: reqwest::Client::new(),
+            geoip: crate::auth::geoip::GeoIp::open(&shared.config.geoip.database_path),
+        };
+        let mut connection = state
+            .redis_client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("valkey");
+        let clear = async |connection: &mut redis::aio::MultiplexedConnection| {
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg("wcl:*")
+                .query_async(connection)
+                .await
+                .expect("keys");
+            for key in keys {
+                let _: () = redis::cmd("DEL")
+                    .arg(key)
+                    .query_async(connection)
+                    .await
+                    .expect("del");
+            }
+        };
+        clear(&mut connection).await;
+
+        assert!(budget::take_call(&state).await.is_ok());
+        assert!(budget::take_call(&state).await.is_ok());
+        let refused = budget::take_call(&state)
+            .await
+            .expect_err("the third call is over the allowance");
+        assert_eq!(
+            actix_web::ResponseError::status_code(&refused),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        clear(&mut connection).await;
+        budget::pause(&state).await;
+        assert!(
+            budget::take_call(&state).await.is_err(),
+            "a 429 pauses every call"
+        );
+        clear(&mut connection).await;
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
+    async fn deploy_smoke_guild_admins_link_warcraft_logs() {
+        let state = migrated_state().await;
+        let admin = insert_user_with_session(&state).await;
+        let raider = insert_user_with_session(&state).await;
+        let guild_id: Uuid = sqlx::query_scalar(
+            "insert into guilds (name, realm, region, faction) values ('Logged', 'smoke', 'eu', 'horde') returning id",
+        )
+        .fetch_one(&state.db_pool)
+        .await
+        .expect("guild should insert");
+        insert_membership(&state, guild_id, admin.id, "admin").await;
+        insert_membership(&state, guild_id, raider.id, "raider").await;
+
+        let app =
+            test::init_service(App::new().app_data(state.clone()).service(routes::api_v1())).await;
+        let link = async |user: &TestUser, url: &str| {
+            let request = test::TestRequest::patch()
+                .uri(&format!("/api/v1/guilds/{guild_id}"))
+                .cookie(user.cookie.clone())
+                .insert_header(("X-CSRF-Token", user.csrf.clone()))
+                .set_json(serde_json::json!({ "warcraftlogs_url": url }))
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            let status = response.status();
+            let body: serde_json::Value = test::read_body_json(response).await;
+            (status, body)
+        };
+
+        let (status, body) = link(&admin, "https://www.warcraftlogs.com/guild/id/834183").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["guild"]["warcraftlogs_guild_id"], 834183);
+        let (status, body) = link(&admin, "https://www.warcraftlogs.com/guild/eu/pvp/x").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "guilds.invalid_warcraftlogs_url");
+        let (status, _) = link(&raider, "").await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "only admins change the guild"
+        );
+        let (status, body) = link(&admin, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["guild"]["warcraftlogs_guild_id"].is_null());
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires Postgres and Redis; runs in CI"]
     async fn deploy_smoke_short_links_resolve_for_members_only() {
         let state = migrated_state().await;
         let member = insert_user_with_session(&state).await;
@@ -1436,20 +1540,16 @@ mod deploy_smoke_tests {
 #[cfg(test)]
 mod warcraftlogs_tests {
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
 
     use crate::{
         config::Config,
         warcraftlogs::{
             client::{WarcraftLogsClient, build_basic_auth_value, extract_graphql_data},
-            dto::{Actor, CharacterRankingsResponse, ZoneRankingsSummary},
-            normalize::normalize_zone_rankings,
-            queries::GET_CHARACTER_RANKINGS,
-            service::{build_snapshot, find_player_actor_id},
+            normalize::normalize_raid_logs,
+            queries::{Metric, character_rankings_query},
+            raids::{raids_for, zone_ids},
         },
     };
-
-    const WCL_TEST_CHARACTER_NAME: &str = "Kravá";
 
     #[test]
     fn warcraftlogs_basic_auth_header_uses_client_credentials() {
@@ -1470,179 +1570,53 @@ mod warcraftlogs_tests {
     }
 
     #[test]
-    fn warcraftlogs_character_rankings_decodes_class_id_field() {
-        let response = extract_graphql_data::<CharacterRankingsResponse>(json!({
-            "data": {
-                "characterData": {
-                    "character": {
-                        "id": 1001,
-                        "name": "Kravá",
-                        "classID": 8,
-                        "server": {
-                            "name": "Firemaw",
-                            "slug": "firemaw",
-                            "region": {
-                                "name": "EU",
-                                "slug": "EU"
-                            }
-                        },
-                        "zoneRankings": null
-                    }
-                }
-            }
-        }))
-        .expect("classID should decode");
-
-        assert_eq!(response.character_data.character.unwrap().class_id, 8);
-    }
-
-    #[test]
-    fn warcraftlogs_zone_rankings_are_normalized_and_sorted() {
-        let raw = json!({
-            "bestPerformanceAverage": 88.4,
-            "medianPerformanceAverage": 72.2,
-            "totalKills": 9,
-            "rankings": [
-                {
-                    "encounter": { "id": 3, "name": "Third Boss" },
-                    "rankPercent": 91.1,
-                    "medianPercent": 73.0,
-                    "totalKills": 2,
-                    "fastestKill": 123000,
-                    "bestAmount": 456.7,
-                    "spec": "Fire",
-                    "allStars": {
-                        "points": 100.5,
-                        "rank": "hidden",
-                        "rankPercent": 95.0,
-                        "total": 1000
-                    }
-                },
-                {
-                    "encounter": { "id": 1, "name": "First Boss" },
-                    "rankPercent": null,
-                    "medianPercent": null,
-                    "totalKills": 7,
-                    "fastestKill": 89000,
-                    "bestAmount": 222.0,
-                    "spec": "Fire",
-                    "allStars": null
-                }
-            ]
-        });
-
-        let normalized = normalize_zone_rankings(Some(&raw));
-
-        assert_eq!(normalized.best_performance_average, Some(88.4));
-        assert_eq!(normalized.median_performance_average, Some(72.2));
-        assert_eq!(normalized.total_kills, 9);
-        assert_eq!(normalized.rankings[0].encounter_id, 1);
-        assert_eq!(normalized.rankings[1].encounter_id, 3);
-        assert_eq!(
-            normalized.rankings[1].all_stars.as_ref().unwrap().rank,
-            None
-        );
-    }
-
-    #[test]
-    fn warcraftlogs_actor_matching_uses_player_type_and_case_insensitive_name() {
-        let actors = vec![
-            Actor {
-                id: 10,
-                name: WCL_TEST_CHARACTER_NAME.to_string(),
-                r#type: "Pet".to_string(),
-            },
-            Actor {
-                id: 20,
-                name: "KRAVÁ".to_string(),
-                r#type: "Player".to_string(),
-            },
-        ];
+    fn warcraftlogs_rankings_query_asks_each_zone_once_by_metric() {
+        let (_, raids) = raids_for("classicann").unwrap();
+        let query = character_rankings_query(&zone_ids(raids), Metric::Hps);
 
         assert_eq!(
-            find_player_actor_id(&actors, &WCL_TEST_CHARACTER_NAME.to_lowercase()),
-            Some(20)
+            query.matches("zoneRankings").count(),
+            1,
+            "BT and Hyjal share a zone"
         );
-    }
+        assert!(query.contains("z1060: zoneRankings(zoneID: 1060, metric: hps)"));
 
-    #[test]
-    fn warcraftlogs_snapshot_is_partial_when_gear_fetch_fails() {
-        let snapshot = build_snapshot(
-            uuid::Uuid::nil(),
-            Some(1001),
-            json!({ "rankings": [] }),
-            ZoneRankingsSummary {
-                rankings: Vec::new(),
-                best_performance_average: Some(80.0),
-                median_performance_average: Some(70.0),
-                total_kills: 4,
-            },
-            None,
-            Some("no recent report".to_string()),
-            json!({ "character": "raw" }),
-        );
-
-        assert_eq!(snapshot.character_id, uuid::Uuid::nil());
-        assert_eq!(snapshot.warcraftlogs_character_id, Some(1001));
-        assert_eq!(snapshot.best_performance_average, Some(80.0));
-        assert_eq!(snapshot.median_performance_average, Some(70.0));
-        assert_eq!(snapshot.total_kills, 4);
-        assert!(snapshot.partial);
-        assert_eq!(snapshot.error.as_deref(), Some("no recent report"));
-        assert_eq!(snapshot.gear, None);
+        let (_, raids) = raids_for("forever").unwrap();
+        let query = character_rankings_query(&zone_ids(raids), Metric::Dps);
+        for zone in [3001, 3002, 3003] {
+            assert!(query.contains(&format!(
+                "z{zone}: zoneRankings(zoneID: {zone}, metric: dps)"
+            )));
+        }
     }
 
     #[actix_web::test]
-    #[ignore = "requires real WCL credentials, database access, and external Warcraft Logs API access"]
-    async fn warcraftlogs_live_rankings_fetches_krava_from_db_character_data() {
+    #[ignore = "requires real WCL credentials and external Warcraft Logs API access"]
+    async fn warcraftlogs_live_rankings_cover_black_temple_and_hyjal() {
         dotenvy::dotenv().ok();
 
         let config = Config::from_env().expect("backend .env should include WCL credentials");
-        let db_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&config.database.url())
-            .await
-            .expect("database should be reachable");
-        let (server_slug, server_region) = sqlx::query_as::<_, (String, String)>(
-            r#"
-            select server, region
-            from characters
-            where lower(name) = lower($1)
-              and deleted_at is null
-            order by created_at desc
-            limit 1
-            "#,
-        )
-        .bind(WCL_TEST_CHARACTER_NAME)
-        .fetch_optional(&db_pool)
-        .await
-        .expect("character lookup should query")
-        .expect("Kravá should exist in characters table");
         let http_client = reqwest::Client::builder()
             .user_agent("raid-composition-backend-test/0.1")
             .build()
             .expect("http client");
         let client = WarcraftLogsClient::new(&http_client, &config.warcraftlogs);
         let token = client.access_token().await.expect("WCL token");
+        let (site, raids) = raids_for("classicann").unwrap();
 
         let response = client
-            .query::<serde_json::Value>(
+            .query_site::<serde_json::Value>(
+                site,
                 &token,
-                GET_CHARACTER_RANKINGS,
-                json!({
-                    "name": WCL_TEST_CHARACTER_NAME,
-                    "serverSlug": server_slug,
-                    "serverRegion": server_region,
-                    "zoneID": config.warcraftlogs.zone_id,
-                }),
+                &character_rankings_query(&zone_ids(raids), Metric::Dps),
+                json!({ "name": "Kravá", "serverSlug": "spineshatter", "serverRegion": "eu" }),
             )
             .await
             .expect("WCL rankings response");
+        let logs = normalize_raid_logs(&response["characterData"]["character"], raids, Metric::Dps);
 
-        assert_eq!(
-            response["characterData"]["character"]["name"].as_str(),
-            Some(WCL_TEST_CHARACTER_NAME)
-        );
+        assert!(logs.total_kills > 0);
+        assert!(logs.best_performance_average.is_some());
     }
 }
 
@@ -1774,7 +1748,7 @@ mod battlenet_tests {
             raw: json!({ "profile": { "id": 12345 }, "media": null }),
         };
 
-        let snapshot = build_snapshot(uuid::Uuid::nil(), summary);
+        let snapshot = build_snapshot(uuid::Uuid::nil(), summary, None);
 
         assert_eq!(snapshot.character_id, uuid::Uuid::nil());
         assert_eq!(snapshot.battlenet_character_id, Some(12345));
