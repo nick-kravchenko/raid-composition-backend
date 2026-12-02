@@ -1517,6 +1517,42 @@ mod deploy_smoke_tests {
         assert_eq!(saved["composition"]["revision"], 2);
         assert_eq!(saved["composition"]["name"], "Kara Tuesday");
 
+        // A flexed spec is saved with the raids; a save without `flex` keeps it.
+        let (status, flexed) = send(&admin, "PUT", composition_uri.clone(), {
+            let mut body = save(&main_id, json!(raider_character), 2, 10).unwrap();
+            body["flex"] = json!({
+                main_id.to_string(): { "spec": "Feral", "role": "tank" },
+                alt_id.to_string(): { "spec": "Holy", "role": "heal" },
+            });
+            Some(body)
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{flexed}");
+        assert_eq!(
+            flexed["composition"]["flex"],
+            json!({ main_id.to_string(): { "spec": "Feral", "role": "tank" } }),
+            "only placed characters keep a flex"
+        );
+        let (status, kept) = send(
+            &admin,
+            "PUT",
+            composition_uri.clone(),
+            save(&main_id, json!(raider_character), 3, 10),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{kept}");
+        assert_eq!(
+            kept["composition"]["flex"][main_id.to_string()]["role"],
+            "tank"
+        );
+        let (status, bad) = send(&admin, "PUT", composition_uri.clone(), {
+            let mut body = save(&main_id, json!(raider_character), 4, 10).unwrap();
+            body["flex"] = json!({ main_id.to_string(): { "spec": "Feral", "role": "bear" } });
+            Some(body)
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
         // A second editor holding the old revision is told to reload, not silently overwritten.
         let (status, stale) = send(
             &admin,
@@ -1529,7 +1565,7 @@ mod deploy_smoke_tests {
         assert_eq!(stale["error"]["code"], "composition.revision_conflict");
 
         // Every supported size saves, and raiders read the result; outsiders and applicants do not.
-        for (revision, size) in (2..).zip([20, 25, 40]) {
+        for (revision, size) in (4..).zip([20, 25, 40]) {
             let (status, body) = send(
                 &admin,
                 "PUT",

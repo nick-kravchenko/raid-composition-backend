@@ -11,7 +11,8 @@ use crate::{
     characters::dto::GameVersion,
     compositions::dto::{
         CompositionDto, CompositionRaidDto, CompositionResponseDto, CompositionsQuery,
-        CompositionsResponseDto, CreateCompositionRequestDto, UpdateCompositionRequestDto,
+        CompositionsResponseDto, CreateCompositionRequestDto, FlexDto, FlexSpecDto,
+        UpdateCompositionRequestDto,
     },
     guilds::service as guild_service,
     state::AppState,
@@ -21,6 +22,8 @@ const RAID_SIZES: [i32; 4] = [10, 20, 25, 40];
 const MAX_RAIDS: usize = 20;
 const MAX_TITLE_CHARS: usize = 100;
 const MAX_NAME_CHARS: usize = 100;
+const MAX_SPEC_CHARS: usize = 32;
+const FLEX_ROLES: [&str; 4] = ["tank", "heal", "melee", "ranged"];
 
 #[derive(Debug, FromRow)]
 struct CompositionRow {
@@ -31,6 +34,7 @@ struct CompositionRow {
     name: String,
     raid_size: i32,
     raids: Json<Vec<CompositionRaidDto>>,
+    flex: Json<FlexDto>,
     revision: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -66,7 +70,7 @@ pub async fn list_compositions_response(
 
     let rows = sqlx::query_as::<_, CompositionRow>(
         r#"
-        select id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        select id, number, guild_id, game_version, name, raid_size, raids, flex, revision, created_at, updated_at
         from compositions
         where guild_id = $1
           and deleted_at is null
@@ -161,7 +165,7 @@ pub async fn create_composition_response(
         r#"
         insert into compositions (guild_id, game_version, name, raid_size, raids, created_by_user_id)
         values ($1, $2, $3, $4, $5, $6)
-        returning id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        returning id, number, guild_id, game_version, name, raid_size, raids, flex, revision, created_at, updated_at
         "#,
     )
     .bind(guild_id)
@@ -198,16 +202,22 @@ pub async fn update_composition_response(
     validate_raid_size(payload.raid_size)?;
     let roster = load_roster(&state.db_pool, guild_id, &current.game_version).await?;
     validate_raids(&payload.raids, payload.raid_size, &roster)?;
+    let flex = payload
+        .flex
+        .as_ref()
+        .map(|flex| validate_flex(flex, &payload.raids))
+        .transpose()?;
 
     let row = sqlx::query_as::<_, CompositionRow>(
         r#"
         update compositions
-        set name = $3, raid_size = $4, raids = $5, revision = revision + 1
+        set name = $3, raid_size = $4, raids = $5, flex = coalesce($7, flex),
+            revision = revision + 1
         where id = $1
           and guild_id = $2
           and revision = $6
           and deleted_at is null
-        returning id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        returning id, number, guild_id, game_version, name, raid_size, raids, flex, revision, created_at, updated_at
         "#,
     )
     .bind(composition_id)
@@ -216,6 +226,7 @@ pub async fn update_composition_response(
     .bind(payload.raid_size)
     .bind(Json(&payload.raids))
     .bind(payload.revision)
+    .bind(flex.map(Json))
     .fetch_optional(&state.db_pool)
     .await?
     .ok_or_else(|| {
@@ -287,7 +298,7 @@ async fn load_composition(
 ) -> Result<CompositionRow, ApiError> {
     sqlx::query_as::<_, CompositionRow>(
         r#"
-        select id, number, guild_id, game_version, name, raid_size, raids, revision, created_at, updated_at
+        select id, number, guild_id, game_version, name, raid_size, raids, flex, revision, created_at, updated_at
         from compositions
         where id = $1
           and guild_id = $2
@@ -368,6 +379,37 @@ fn validate_raids(
     Ok(())
 }
 
+/// Keeps the flex of characters placed in `raids` and drops the rest, so a save racing a
+/// removal never fails. Which specs a class has is the client's concern, as for a character's
+/// own spec.
+fn validate_flex(flex: &FlexDto, raids: &[CompositionRaidDto]) -> Result<FlexDto, ApiError> {
+    let placed: HashSet<Uuid> = raids
+        .iter()
+        .flat_map(|raid| raid.slots.iter().flatten().chain(&raid.bench))
+        .copied()
+        .collect();
+    let mut kept = FlexDto::new();
+    for (character_id, choice) in flex {
+        let spec = choice.spec.trim();
+        if spec.is_empty()
+            || spec.chars().count() > MAX_SPEC_CHARS
+            || !FLEX_ROLES.contains(&choice.role.as_str())
+        {
+            return Err(invalid_raids("A flexed spec is invalid."));
+        }
+        if placed.contains(character_id) {
+            kept.insert(
+                *character_id,
+                FlexSpecDto {
+                    spec: spec.to_string(),
+                    role: choice.role.clone(),
+                },
+            );
+        }
+    }
+    Ok(kept)
+}
+
 fn place_character(
     character_id: Uuid,
     roster: &HashMap<Uuid, Option<Player>>,
@@ -412,6 +454,7 @@ fn row_to_dto(row: CompositionRow) -> Result<CompositionDto, ApiError> {
         name: row.name,
         raid_size: row.raid_size,
         raids: row.raids.0,
+        flex: row.flex.0,
         revision: row.revision,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -549,5 +592,56 @@ mod tests {
             validate_raid_size(size).expect("valid");
         }
         assert!(validate_raid_size(15).is_err());
+    }
+
+    fn flex(entries: &[(Uuid, &str, &str)]) -> FlexDto {
+        entries
+            .iter()
+            .map(|(id, spec, role)| {
+                (
+                    *id,
+                    FlexSpecDto {
+                        spec: spec.to_string(),
+                        role: role.to_string(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flex_keeps_placed_characters_and_drops_the_rest() {
+        let (slotted, benched, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let raids = [raid(slots(&[slotted]), vec![benched])];
+        let kept = validate_flex(
+            &flex(&[
+                (slotted, " Feral ", "tank"),
+                (benched, "Balance", "ranged"),
+                (gone, "Holy", "heal"),
+            ]),
+            &raids,
+        )
+        .unwrap();
+        assert_eq!(
+            kept,
+            flex(&[(slotted, "Feral", "tank"), (benched, "Balance", "ranged")])
+        );
+    }
+
+    #[test]
+    fn flex_rejects_unknown_roles_and_blank_or_long_specs() {
+        let id = Uuid::new_v4();
+        let raids = [raid(slots(&[id]), vec![])];
+        for (spec, role) in [
+            ("Feral", "unknown"),
+            ("Feral", "Tank"),
+            ("  ", "tank"),
+            (&"x".repeat(33)[..], "tank"),
+        ] {
+            assert!(
+                validate_flex(&flex(&[(id, spec, role)]), &raids).is_err(),
+                "{spec:?} {role:?}"
+            );
+        }
     }
 }

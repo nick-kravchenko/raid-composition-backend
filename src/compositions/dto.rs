@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -11,6 +13,16 @@ pub struct CompositionRaidDto {
     pub bench: Vec<Uuid>,
 }
 
+/// A spec a character plays in one composition instead of their own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlexSpecDto {
+    pub spec: String,
+    pub role: String,
+}
+
+/// Flexed specs by character id.
+pub type FlexDto = BTreeMap<Uuid, FlexSpecDto>;
+
 #[derive(Debug, Deserialize)]
 pub struct CreateCompositionRequestDto {
     pub game_version: String,
@@ -23,6 +35,9 @@ pub struct UpdateCompositionRequestDto {
     pub name: String,
     pub raid_size: i32,
     pub raids: Vec<CompositionRaidDto>,
+    /// Replaces the stored flex when present; clients that predate it leave it untouched.
+    #[serde(default)]
+    pub flex: Option<FlexDto>,
     pub revision: i32,
 }
 
@@ -41,6 +56,7 @@ pub struct CompositionDto {
     pub name: String,
     pub raid_size: i32,
     pub raids: Vec<CompositionRaidDto>,
+    pub flex: FlexDto,
     pub revision: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
