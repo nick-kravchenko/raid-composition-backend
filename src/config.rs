@@ -282,6 +282,12 @@ impl RedisConfig {
     }
 }
 
+/// What the bot may do in a server it is added to, for posting events and their sign-ups:
+/// View Channels (1 << 10), Send Messages (1 << 11), Embed Links (1 << 14) and
+/// Read Message History (1 << 16), which lets it find its own posts again after a restart.
+/// Nothing that touches roles, members or other people's messages.
+const BOT_PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 14) | (1 << 16);
+
 impl DiscordConfig {
     pub fn authorization_url(&self, state: &str) -> String {
         format!(
@@ -294,11 +300,13 @@ impl DiscordConfig {
 
     /// Adds the bot to a server the user picks. Discord lists only servers where the user has
     /// Manage Server; the chosen server comes back in the token exchange, not just the redirect.
+    /// Running it again for a server the bot is in grants the bot's role any new permissions.
     pub fn install_authorization_url(&self, state: &str) -> String {
         format!(
-            "https://discord.com/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=bot%20applications.commands&permissions=0&integration_type=0&state={}",
+            "https://discord.com/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=bot%20applications.commands&permissions={}&integration_type=0&state={}",
             percent_encode_url_component(&self.client_id),
             percent_encode_url_component(&self.install_redirect_url),
+            BOT_PERMISSIONS,
             percent_encode_url_component(state)
         )
     }
@@ -858,13 +866,13 @@ mod tests {
     }
 
     #[test]
-    fn discord_install_url_requests_the_bot_scope_without_permissions() {
+    fn discord_install_url_requests_the_bot_scope_and_event_permissions() {
         let config = config_from(&valid_env()).expect("config should load");
         let url = url::Url::parse(&config.discord.install_authorization_url("st")).unwrap();
         let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
 
         assert_eq!(query["scope"], "bot applications.commands");
-        assert_eq!(query["permissions"], "0");
+        assert_eq!(query["permissions"], "84992");
         assert_eq!(query["response_type"], "code");
         assert_eq!(
             query["redirect_uri"],
