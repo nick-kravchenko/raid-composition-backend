@@ -15,6 +15,7 @@ pub struct Config {
     pub geoip: GeoIpConfig,
     pub warcraftlogs: WarcraftLogsConfig,
     pub battlenet: BattleNetConfig,
+    pub internal: InternalConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,17 @@ pub struct DiscordConfig {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_url: String,
+    /// Where Discord returns after the bot is added to a server: a frontend route.
+    pub install_redirect_url: String,
+}
+
+/// The cluster-internal listener the Discord bot talks to. Never routed from the edge.
+#[derive(Debug, Clone)]
+pub struct InternalConfig {
+    pub port: u16,
+    /// Shared bearer token between the backend and the Discord bot.
+    pub api_token: Vec<u8>,
+    pub discord_bot_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +163,7 @@ impl Config {
                 port: required_port(&get, "APP_PORT")?,
             },
             frontend: FrontendConfig {
-                base_url: frontend_base_url,
+                base_url: frontend_base_url.clone(),
             },
             database: DatabaseConfig {
                 host: required_string(&get, "DB_HOST")?,
@@ -169,6 +181,14 @@ impl Config {
                 client_id: required_string(&get, "DISCORD_CLIENT_ID")?,
                 client_secret: required_string(&get, "DISCORD_CLIENT_SECRET")?,
                 redirect_url: required_url(&get, "DISCORD_REDIRECT_URL")?,
+                install_redirect_url: optional_url(
+                    &get,
+                    "DISCORD_INSTALL_REDIRECT_URL",
+                    &format!(
+                        "{}/discord/install/callback",
+                        frontend_base_url.trim_end_matches('/')
+                    ),
+                )?,
             },
             cookie: CookieConfig {
                 domain: required_string(&get, "COOKIE_DOMAIN")?,
@@ -225,6 +245,15 @@ impl Config {
                 sync_poll_seconds: optional_u64(&get, "BNET_SYNC_POLL_SECONDS", 15)?.max(1),
                 sync_concurrency: optional_u64(&get, "BNET_SYNC_CONCURRENCY", 2)?.clamp(1, 16),
             },
+            internal: InternalConfig {
+                port: optional_port(&get, "INTERNAL_PORT", 8001)?,
+                api_token: required_secret(&get, "INTERNAL_API_TOKEN", 32)?,
+                discord_bot_url: optional_url(
+                    &get,
+                    "DISCORD_BOT_INTERNAL_URL",
+                    "http://raid-composition-discord-bot:8090",
+                )?,
+            },
         })
     }
 }
@@ -259,6 +288,17 @@ impl DiscordConfig {
             "https://discord.com/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=identify&state={}",
             percent_encode_url_component(&self.client_id),
             percent_encode_url_component(&self.redirect_url),
+            percent_encode_url_component(state)
+        )
+    }
+
+    /// Adds the bot to a server the user picks. Discord lists only servers where the user has
+    /// Manage Server; the chosen server comes back in the token exchange, not just the redirect.
+    pub fn install_authorization_url(&self, state: &str) -> String {
+        format!(
+            "https://discord.com/oauth2/authorize?client_id={}&response_type=code&redirect_uri={}&scope=bot%20applications.commands&permissions=0&integration_type=0&state={}",
+            percent_encode_url_component(&self.client_id),
+            percent_encode_url_component(&self.install_redirect_url),
             percent_encode_url_component(state)
         )
     }
@@ -349,6 +389,16 @@ where
     }
 
     Ok(port)
+}
+
+fn optional_port<F>(get: &F, name: &'static str, default: u16) -> Result<u16, ConfigError>
+where
+    F: Fn(&'static str) -> Option<String>,
+{
+    match get(name) {
+        None => Ok(default),
+        Some(_) => required_port(get, name),
+    }
 }
 
 fn optional_bool<F>(get: &F, name: &'static str, default: bool) -> Result<bool, ConfigError>
@@ -530,6 +580,10 @@ mod tests {
             ("WCL_CLIENT_SECRET", "wcl-secret".to_string()),
             ("BNET_CLIENT_ID", "bnet-client".to_string()),
             ("BNET_CLIENT_SECRET", "bnet-secret".to_string()),
+            (
+                "INTERNAL_API_TOKEN",
+                "internal-token-at-least-32-bytes-long".to_string(),
+            ),
         ])
     }
 
@@ -746,11 +800,76 @@ mod tests {
             client_id: "client id".to_string(),
             client_secret: "secret".to_string(),
             redirect_url: "http://localhost:4200/auth?next=/raid".to_string(),
+            install_redirect_url: "http://localhost:4200/discord/install/callback".to_string(),
         };
 
         assert_eq!(
             config.authorization_url("state value"),
             "https://discord.com/oauth2/authorize?client_id=client%20id&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A4200%2Fauth%3Fnext%3D%2Fraid&scope=identify&state=state%20value"
         );
+    }
+
+    #[test]
+    fn internal_and_install_settings_have_defaults() {
+        let config = config_from(&valid_env()).expect("config should load");
+
+        assert_eq!(config.internal.port, 8001);
+        assert_eq!(
+            config.internal.discord_bot_url,
+            "http://raid-composition-discord-bot:8090"
+        );
+        assert_eq!(
+            config.discord.install_redirect_url,
+            "http://localhost:4200/discord/install/callback"
+        );
+    }
+
+    #[test]
+    fn requires_a_strong_internal_api_token() {
+        let mut env = valid_env();
+        env.remove("INTERNAL_API_TOKEN");
+        assert_eq!(
+            config_from(&env).unwrap_err(),
+            ConfigError::Missing {
+                name: "INTERNAL_API_TOKEN"
+            }
+        );
+
+        env.insert("INTERNAL_API_TOKEN", "short".to_string());
+        assert_eq!(
+            config_from(&env).unwrap_err(),
+            ConfigError::WeakSecret {
+                name: "INTERNAL_API_TOKEN",
+                minimum_bytes: 32
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_a_zero_internal_port() {
+        let mut env = valid_env();
+        env.insert("INTERNAL_PORT", "0".to_string());
+        assert_eq!(
+            config_from(&env).unwrap_err(),
+            ConfigError::ZeroPort {
+                name: "INTERNAL_PORT"
+            }
+        );
+    }
+
+    #[test]
+    fn discord_install_url_requests_the_bot_scope_without_permissions() {
+        let config = config_from(&valid_env()).expect("config should load");
+        let url = url::Url::parse(&config.discord.install_authorization_url("st")).unwrap();
+        let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+
+        assert_eq!(query["scope"], "bot applications.commands");
+        assert_eq!(query["permissions"], "0");
+        assert_eq!(query["response_type"], "code");
+        assert_eq!(
+            query["redirect_uri"],
+            "http://localhost:4200/discord/install/callback"
+        );
+        assert_eq!(query["state"], "st");
     }
 }

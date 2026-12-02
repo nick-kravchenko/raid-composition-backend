@@ -109,6 +109,10 @@ pub struct GuildMemberDiscordDto {
     pub id: String,
     pub username: Option<String>,
     pub global_name: Option<String>,
+    /// Nickname in the guild's linked Discord server, when the member is in it.
+    pub server_nick: Option<String>,
+    /// What the guild's Discord server shows for this member, falling back to the login profile.
+    pub display_name: Option<String>,
     pub avatar_url: String,
 }
 

@@ -1819,6 +1819,7 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "subtle",
+ "tokio",
  "url",
  "uuid",
 ]

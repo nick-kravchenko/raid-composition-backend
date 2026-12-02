@@ -1018,7 +1018,7 @@ pub(crate) async fn validate_csrf_async(
     Ok(())
 }
 
-async fn write_audit_event(
+pub(crate) async fn write_audit_event(
     pool: &PgPool,
     user_id: Option<Uuid>,
     session_id: Option<Uuid>,

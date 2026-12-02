@@ -34,6 +34,22 @@ pub fn scope() -> Scope {
             web::post().to(crate::battlenet::guild_imports::sync_retry),
         )
         .route("/by-code/{code}", web::get().to(by_code))
+        .route(
+            "/{guild_id}/discord",
+            web::get().to(crate::discord::links::status),
+        )
+        .route(
+            "/{guild_id}/discord",
+            web::delete().to(crate::discord::links::unlink),
+        )
+        .route(
+            "/{guild_id}/discord/install-url",
+            web::post().to(crate::discord::links::install_url),
+        )
+        .route(
+            "/{guild_id}/discord/resync",
+            web::post().to(crate::discord::links::resync),
+        )
         .route("", web::get().to(list))
         .route("/{guild_id}", web::get().to(get))
         .route("/{guild_id}/select", web::put().to(select))

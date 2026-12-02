@@ -18,12 +18,15 @@ mod characters;
 mod compositions;
 mod config;
 mod db;
+mod discord;
 mod guilds;
 mod state;
 mod warcraftlogs;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A full member page from the bot: up to 1000 members of a few hundred bytes each.
+const INTERNAL_JSON_LIMIT: usize = 2 * 1024 * 1024;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -119,8 +122,11 @@ async fn main() -> std::io::Result<()> {
     });
 
     let _battlenet_workers = battlenet::worker::start(state.clone());
+    let _discord_cleanup = discord::cleanup::start(state.clone());
 
-    HttpServer::new(move || {
+    let public_state = state.clone();
+    let public = HttpServer::new(move || {
+        let state = &public_state;
         let cors = Cors::default()
             .allowed_origin(&state.config.frontend.base_url)
             .allowed_methods(vec!["GET", "POST", "PATCH", "DELETE", "OPTIONS"])
@@ -140,8 +146,27 @@ async fn main() -> std::io::Result<()> {
             .service(routes::api_v1())
     })
     .bind(("0.0.0.0", app_port))?
-    .run()
-    .await
+    .run();
+
+    // Bot-facing API on its own port, which no ingress or edge proxy routes to.
+    let internal_port = state.config.internal.port;
+    println!("Starting internal server on port: {internal_port}");
+    let internal = HttpServer::new(move || {
+        App::new()
+            .app_data(state.clone())
+            .app_data(
+                web::JsonConfig::default()
+                    .limit(INTERNAL_JSON_LIMIT)
+                    .error_handler(json_error_handler),
+            )
+            .wrap(Logger::new(r#"%a "%r" %s %b %T"#))
+            .service(discord::internal::scope())
+    })
+    .workers(2)
+    .bind(("0.0.0.0", internal_port))?
+    .run();
+
+    tokio::try_join!(public, internal).map(|_| ())
 }
 
 fn mask_secret(_value: &str) -> &'static str {

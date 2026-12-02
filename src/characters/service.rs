@@ -26,6 +26,7 @@ struct CharacterRow {
     player_name: Option<String>,
     owner_discord_id: Option<String>,
     owner_display_name: Option<String>,
+    owner_server_nick: Option<String>,
     can_manage: bool,
     provider_managed: bool,
     can_release_owner: bool,
@@ -85,6 +86,11 @@ const CHARACTER_JOINS: &str = r#"
         from characters c
         left join discord_identities owner_identity on owner_identity.user_id = c.user_id
         left join discord_profiles owner_profile on owner_profile.discord_identity_id = owner_identity.id
+        left join guild_discord_links owner_link on owner_link.guild_id = c.guild_id
+        left join discord_server_members owner_member
+               on owner_member.discord_guild_id = owner_link.discord_guild_id
+              and owner_member.discord_user_id = owner_identity.discord_user_id
+              and owner_member.left_at is null
         left join character_battlenet_snapshots b on b.character_id = c.id
         left join character_warcraftlogs_snapshots w on w.character_id = c.id
 "#;
@@ -247,7 +253,15 @@ fn select_character_columns() -> &'static str {
         c.user_id,
         c.player_name,
         owner_identity.discord_user_id as owner_discord_id,
-        coalesce(owner_profile.global_name, owner_profile.username) as owner_display_name,
+        -- What the guild's Discord server shows, falling back to the login profile.
+        coalesce(
+            owner_member.nick,
+            owner_member.global_name,
+            owner_profile.global_name,
+            owner_member.username,
+            owner_profile.username
+        ) as owner_display_name,
+        owner_member.nick as owner_server_nick,
         (
             c.user_id is not distinct from $2
             or exists (
@@ -356,6 +370,7 @@ fn character_row_to_dto(row: CharacterRow) -> Result<CharacterDto, ApiError> {
     let owner = row.owner_discord_id.map(|discord_id| CharacterOwnerDto {
         discord_id,
         display_name: row.owner_display_name,
+        server_nick: row.owner_server_nick,
     });
 
     Ok(CharacterDto {

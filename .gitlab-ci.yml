@@ -74,6 +74,7 @@ validate:
     WCL_CLIENT_SECRET: ci
     BNET_CLIENT_ID: ci
     BNET_CLIENT_SECRET: ci
+    INTERNAL_API_TOKEN: ci-only-internal-api-token-at-least-32-bytes
   before_script:
     - apk add --no-cache musl-dev postgresql18-client
     - |

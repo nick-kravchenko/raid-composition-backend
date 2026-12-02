@@ -45,6 +45,8 @@ struct GuildMemberRow {
     discord_global_name: Option<String>,
     discord_avatar: Option<String>,
     discord_discriminator: Option<String>,
+    discord_server_nick: Option<String>,
+    discord_display_name: Option<String>,
 }
 
 pub async fn list_guilds_response(
@@ -257,10 +259,18 @@ pub async fn list_members_response(
             dp.username as discord_username,
             dp.global_name as discord_global_name,
             dp.avatar as discord_avatar,
-            dp.discriminator as discord_discriminator
+            dp.discriminator as discord_discriminator,
+            sm.nick as discord_server_nick,
+            coalesce(sm.nick, sm.global_name, dp.global_name, sm.username, dp.username)
+                as discord_display_name
         from guild_memberships gm
         join discord_identities di on di.user_id = gm.user_id
         left join discord_profiles dp on dp.discord_identity_id = di.id
+        left join guild_discord_links gl on gl.guild_id = gm.guild_id
+        left join discord_server_members sm
+               on sm.discord_guild_id = gl.discord_guild_id
+              and sm.discord_user_id = di.discord_user_id
+              and sm.left_at is null
         where gm.guild_id = $1
           and gm.deleted_at is null
         order by gm.created_at asc
@@ -320,10 +330,18 @@ pub async fn update_member_role_response(
             dp.username as discord_username,
             dp.global_name as discord_global_name,
             dp.avatar as discord_avatar,
-            dp.discriminator as discord_discriminator
+            dp.discriminator as discord_discriminator,
+            sm.nick as discord_server_nick,
+            coalesce(sm.nick, sm.global_name, dp.global_name, sm.username, dp.username)
+                as discord_display_name
         from updated_membership um
         join discord_identities di on di.user_id = um.user_id
         left join discord_profiles dp on dp.discord_identity_id = di.id
+        left join guild_discord_links gl on gl.guild_id = $1
+        left join discord_server_members sm
+               on sm.discord_guild_id = gl.discord_guild_id
+              and sm.discord_user_id = di.discord_user_id
+              and sm.left_at is null
         "#,
     )
     .bind(guild_id)
@@ -455,7 +473,11 @@ async fn load_visible_guild(
     .ok_or_else(guild_not_found)
 }
 
-async fn require_admin(pool: &PgPool, guild_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn require_admin(
+    pool: &PgPool,
+    guild_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
     let role = require_membership(pool, guild_id, user_id).await?;
     if role != GuildRole::Admin {
         return Err(ApiError::forbidden(
@@ -483,7 +505,7 @@ pub(crate) async fn require_roster_access(
     Ok(role)
 }
 
-async fn require_membership(
+pub(crate) async fn require_membership(
     pool: &PgPool,
     guild_id: Uuid,
     user_id: Uuid,
@@ -533,6 +555,8 @@ fn member_row_to_dto(row: GuildMemberRow) -> Result<GuildMemberDto, ApiError> {
             id: row.discord_user_id.clone(),
             username: row.discord_username,
             global_name: row.discord_global_name,
+            server_nick: row.discord_server_nick,
+            display_name: row.discord_display_name,
             avatar_url: avatar_url(
                 &row.discord_user_id,
                 row.discord_avatar.as_deref(),
@@ -607,6 +631,8 @@ mod tests {
             discord_global_name: Some("Thrall".to_string()),
             discord_avatar: Some("avatar_hash".to_string()),
             discord_discriminator: Some("0001".to_string()),
+            discord_server_nick: Some("Warchief".to_string()),
+            discord_display_name: Some("Warchief".to_string()),
         };
 
         let dto = member_row_to_dto(member).expect("dto");
@@ -614,6 +640,8 @@ mod tests {
         assert_eq!(dto.discord.id, "123456789");
         assert_eq!(dto.discord.username.as_deref(), Some("thrall"));
         assert_eq!(dto.discord.global_name.as_deref(), Some("Thrall"));
+        assert_eq!(dto.discord.server_nick.as_deref(), Some("Warchief"));
+        assert_eq!(dto.discord.display_name.as_deref(), Some("Warchief"));
         assert_eq!(
             dto.discord.avatar_url,
             "https://cdn.discordapp.com/avatars/123456789/avatar_hash.png?size=128"

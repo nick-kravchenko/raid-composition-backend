@@ -20,6 +20,7 @@ src/
   config.rs               # Environment-driven application config
   db.rs                   # PostgreSQL connection setup
   auth/                   # Auth service, Discord client, crypto, and GeoIP helpers
+  discord/                # Discord server links, bot-facing internal API, member retention
   api/
     routes/               # Versioned route registration
       v1/
@@ -62,6 +63,7 @@ Required variables:
 | `DISCORD_REDIRECT_URL` | Exact Discord OAuth redirect URL sent during authorization and token exchange. |
 | `DISCORD_TOKEN_ENCRYPTION_KEY` | 32-byte Discord token encryption key, encoded as hex, standard base64, or unpadded URL-safe base64. |
 | `SESSION_HMAC_SECRET` | Secret used to HMAC session, CSRF, and OAuth state tokens. Must be at least 32 bytes. |
+| `INTERNAL_API_TOKEN` | Bearer token shared with the Discord bot for the internal API. Must be at least 32 bytes. |
 | `GEOIP_DATABASE_PATH` | Path to a MaxMind GeoLite2 City `.mmdb` file. Missing files disable GeoIP lookup without failing startup. |
 | `COOKIE_DOMAIN` | Cookie domain for auth/session cookies. |
 | `WCL_CLIENT_ID` | Warcraft Logs API client ID. |
@@ -97,6 +99,14 @@ Optional Battle.net variables:
 | `BNET_SYNC_POLL_SECONDS` | `15` | How often an idle worker looks for due refreshes. |
 | `BNET_SYNC_CONCURRENCY` | `2` | Refresh workers per API process (1-16). |
 
+Optional Discord bot variables:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `INTERNAL_PORT` | `8001` | Port of the internal listener that serves only `/internal/*` to the Discord bot. Never expose it through an ingress or edge proxy. |
+| `DISCORD_BOT_INTERNAL_URL` | `http://raid-composition-discord-bot:8090` | Base URL of the bot's internal API, used to request member resyncs. |
+| `DISCORD_INSTALL_REDIRECT_URL` | `${FRONTEND_BASE_URL}/discord/install/callback` | Where Discord returns after the bot is added to a server. Must be registered on the Discord application. |
+
 Optional logging variables:
 
 | Variable | Default | Description |
@@ -130,6 +140,7 @@ DISCORD_CLIENT_SECRET=your_discord_client_secret
 DISCORD_REDIRECT_URL=http://localhost:4200/auth/discord/callback
 DISCORD_TOKEN_ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000
 SESSION_HMAC_SECRET=replace-with-at-least-32-random-bytes
+INTERNAL_API_TOKEN=replace-with-at-least-32-random-bytes
 GEOIP_DATABASE_PATH=/app/local/GeoLite2-City.mmdb
 
 COOKIE_DOMAIN=localhost
@@ -149,7 +160,7 @@ Generate local development secrets with:
 openssl rand -hex 32
 ```
 
-Use a different generated value for `DISCORD_TOKEN_ENCRYPTION_KEY` and `SESSION_HMAC_SECRET`.
+Use a different generated value for `DISCORD_TOKEN_ENCRYPTION_KEY`, `SESSION_HMAC_SECRET` and `INTERNAL_API_TOKEN`.
 
 ## Running Locally
 
@@ -298,6 +309,23 @@ Base path: `/api/v1`
 | `GET` | `/health` | Checks application liveness. |
 | `GET` | `/health/postgres` | Checks PostgreSQL connectivity with `SELECT 1`. |
 | `GET` | `/health/redis` | Checks Redis connectivity with an authenticated `PING`. |
+| `GET` | `/guilds/{guild_id}/discord` | Returns the linked Discord server (name, icon, bot presence, member count, last full sync). Any member. |
+| `POST` | `/guilds/{guild_id}/discord/install-url` | Starts adding the bot to a Discord server. Requires CSRF and guild admin. |
+| `POST` | `/discord/install/callback` | Completes the install from the frontend callback and links the server. Requires CSRF, the browser that started it and guild admin. |
+| `POST` | `/guilds/{guild_id}/discord/resync` | Asks the bot for a full member sync; `429` within five minutes of the last. Requires CSRF and guild admin. |
+| `DELETE` | `/guilds/{guild_id}/discord` | Unlinks the server. Other guilds on the same server keep their link. Requires CSRF and guild admin. |
+
+Internal API (separate `INTERNAL_PORT` listener, `Authorization: Bearer $INTERNAL_API_TOKEN`), used only by the Discord bot:
+
+| Method | Path | Status |
+| --- | --- | --- |
+| `GET` | `/internal/healthz` | Liveness of the internal listener. |
+| `PUT` | `/internal/v1/discord/servers/{discord_guild_id}` | Upserts server name, icon and whether the bot is present. |
+| `POST` | `/internal/v1/discord/servers/{discord_guild_id}/members/sync` | One chunk (up to 1000 members) of a full sync: `{ sync_id, complete, members }`. The `complete` chunk marks members the sync did not see as left. |
+| `PUT` | `/internal/v1/discord/servers/{discord_guild_id}/members/{discord_user_id}` | Upserts one member from a gateway event. |
+| `DELETE` | `/internal/v1/discord/servers/{discord_guild_id}/members/{discord_user_id}` | Marks one member as left. |
+
+Member data of servers no guild links to, or whose bot was removed, and of members who left, is deleted after 30 days.
 
 Guild update payloads use `name`, `realm`, `region`, and `faction`. Guilds and characters cannot be created manually: `POST /guilds`, `POST /guilds/{guild_id}/characters`, its `lookup`, and `PUT /characters/{character_id}/owner` were removed in favor of `POST /guilds/import`.
 
@@ -317,7 +345,7 @@ Single-guild responses include the guild's active invite URL only when the reque
 }
 ```
 
-`GET /guilds/{guild_id}/members` includes Discord identity data for each member:
+`GET /guilds/{guild_id}/members` includes Discord identity data for each member. When the guild is linked to a Discord server, `display_name` is the member's nickname there, falling back to the global name and username; character owners get the same `display_name` and `server_nick`:
 
 ```json
 {
@@ -329,6 +357,8 @@ Single-guild responses include the guild's active invite URL only when the reque
         "id": "123456789",
         "username": "discord_name",
         "global_name": "Display Name",
+        "server_nick": "Raid Leader",
+        "display_name": "Raid Leader",
         "avatar_url": "https://cdn.discordapp.com/avatars/123456789/avatar.png?size=128"
       }
     }

@@ -38,6 +38,8 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-password}
     ports:
       - "${APP_PORT:-8000}:8000"
+      # Internal API for a locally running Discord bot; loopback only.
+      - "127.0.0.1:${INTERNAL_PORT:-8001}:8001"
     develop:
       watch:
         - action: sync

@@ -141,6 +141,8 @@ pub struct CharacterDto {
 pub struct CharacterOwnerDto {
     pub discord_id: String,
     pub display_name: Option<String>,
+    /// Nickname in the guild's linked Discord server, when the owner is a member.
+    pub server_nick: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

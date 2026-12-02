@@ -6,6 +6,10 @@ pub fn scope() -> Scope {
         .service(characters::scope())
         .service(guilds::scope())
         .service(health::scope())
+        .service(web::scope("/discord").route(
+            "/install/callback",
+            web::post().to(crate::discord::links::install_callback),
+        ))
 }
 
 pub mod auth;

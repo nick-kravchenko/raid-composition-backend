@@ -147,6 +147,74 @@ impl DiscordClient {
     }
 }
 
+/// The server a bot install was authorized for, as Discord reports it in the token exchange.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstalledGuild {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallTokenResponse {
+    guild: Option<InstalledGuild>,
+}
+
+impl DiscordClient {
+    /// Exchanges a bot-install code. Only the server is kept: the user token it also returns is
+    /// not stored, because the bot authenticates with its own token.
+    pub async fn exchange_install_code(
+        &self,
+        config: &DiscordConfig,
+        code: &str,
+    ) -> Result<Option<InstalledGuild>, ApiError> {
+        let failed = || {
+            ApiError::bad_gateway(
+                "discord.install_exchange_failed",
+                "Discord did not confirm the bot installation.",
+            )
+        };
+        let response = self
+            .http
+            .post("https://discord.com/api/oauth2/token")
+            .form(&[
+                ("client_id", config.client_id.as_str()),
+                ("client_secret", config.client_secret.as_str()),
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", config.install_redirect_url.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                eprintln!("discord install exchange request failed: {error}");
+                failed()
+            })?;
+
+        if response.status() != StatusCode::OK {
+            eprintln!("discord install exchange returned {}", response.status());
+            return Err(failed());
+        }
+
+        let body = response
+            .json::<InstallTokenResponse>()
+            .await
+            .map_err(|error| {
+                eprintln!("discord install exchange decode failed: {error}");
+                failed()
+            })?;
+        Ok(body.guild)
+    }
+}
+
+pub fn guild_icon_url(discord_guild_id: &str, icon: Option<&str>) -> Option<String> {
+    let icon = icon?;
+    let extension = if icon.starts_with("a_") { "gif" } else { "png" };
+    Some(format!(
+        "https://cdn.discordapp.com/icons/{discord_guild_id}/{icon}.{extension}?size=128"
+    ))
+}
+
 pub fn avatar_url(
     discord_user_id: &str,
     avatar: Option<&str>,
