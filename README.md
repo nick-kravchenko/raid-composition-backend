@@ -325,7 +325,7 @@ Internal API (separate `INTERNAL_PORT` listener, `Authorization: Bearer $INTERNA
 | `PUT` | `/internal/v1/discord/servers/{discord_guild_id}/members/{discord_user_id}` | Upserts one member from a gateway event. |
 | `DELETE` | `/internal/v1/discord/servers/{discord_guild_id}/members/{discord_user_id}` | Marks one member as left. |
 
-Member data of servers no guild links to, or whose bot was removed, and of members who left, is deleted after 30 days.
+Member data is stored only for servers a live guild links to; reports for other servers are acknowledged and dropped. When the bot is removed, every member of that server counts as gone. Servers no guild has used for 30 days (including guilds that were deleted), and members who left more than 30 days ago, are deleted.
 
 Guild update payloads use `name`, `realm`, `region`, and `faction`. Guilds and characters cannot be created manually: `POST /guilds`, `POST /guilds/{guild_id}/characters`, its `lookup`, and `PUT /characters/{character_id}/owner` were removed in favor of `POST /guilds/import`.
 

@@ -54,6 +54,14 @@ create index idx_discord_server_members_left_at
     on discord_server_members(left_at)
     where left_at is not null;
 
+-- When each full member sync started. A sync's final chunk marks as left only members untouched
+-- since its own start, so overlapping syncs and live joins never hide present members.
+create table discord_sync_runs (
+    sync_id uuid primary key,
+    discord_guild_id text not null references discord_servers(discord_guild_id) on delete cascade,
+    started_at timestamptz not null default now()
+);
+
 -- Install (bot authorization) state, bound to the admin's session and the site guild.
 create table discord_install_states (
     state_hash text primary key,

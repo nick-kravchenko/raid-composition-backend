@@ -127,6 +127,7 @@ async fn put_server(
     require_text(Some(&payload.name))?;
     require_text(payload.icon.as_deref())?;
 
+    let mut tx = state.db_pool.begin().await?;
     sqlx::query(
         r#"
         insert into discord_servers (discord_guild_id, name, icon, bot_present, bot_joined_at)
@@ -145,28 +146,48 @@ async fn put_server(
     .bind(&payload.name)
     .bind(&payload.icon)
     .bind(payload.bot_present)
-    .execute(&state.db_pool)
+    .execute(tx.as_mut())
     .await?;
+
+    // Without the bot nobody can see who is still there: treat everyone as gone, so names fall
+    // back and the 30-day member purge applies.
+    if !payload.bot_present {
+        sqlx::query(
+            "update discord_server_members set left_at = now() where discord_guild_id = $1 and left_at is null",
+        )
+        .bind(&discord_guild_id)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    tx.commit().await?;
 
     Ok(HttpResponse::NoContent().finish())
 }
 
-/// Members can arrive before the server's own metadata; a placeholder keeps the order irrelevant.
-async fn ensure_server(
+/// Member data is kept only for servers a live site guild links to. Locks the server row so
+/// chunks and events for one server apply one at a time.
+async fn lock_if_linked(
     tx: &mut Transaction<'_, Postgres>,
     discord_guild_id: &str,
-) -> Result<(), ApiError> {
-    sqlx::query(
+) -> Result<bool, ApiError> {
+    let linked: Option<bool> = sqlx::query_scalar(
         r#"
-        insert into discord_servers (discord_guild_id, name, bot_present, bot_joined_at)
-        values ($1, '', true, now())
-        on conflict (discord_guild_id) do nothing
+        select exists (
+            select 1
+            from guild_discord_links l
+            join guilds g on g.id = l.guild_id
+            where l.discord_guild_id = s.discord_guild_id
+              and g.deleted_at is null
+        )
+        from discord_servers s
+        where s.discord_guild_id = $1
+        for update of s
         "#,
     )
     .bind(discord_guild_id)
-    .execute(tx.as_mut())
+    .fetch_optional(tx.as_mut())
     .await?;
-    Ok(())
+    Ok(linked.unwrap_or(false))
 }
 
 async fn upsert_member(
@@ -225,33 +246,45 @@ async fn sync_members(
     }
 
     let mut tx = state.db_pool.begin().await?;
-    ensure_server(&mut tx, &discord_guild_id).await?;
+    if !lock_if_linked(&mut tx, &discord_guild_id).await? {
+        return Ok(HttpResponse::NoContent().finish());
+    }
+    // The first chunk records when this sync started.
+    sqlx::query(
+        "insert into discord_sync_runs (sync_id, discord_guild_id) values ($1, $2) on conflict (sync_id) do nothing",
+    )
+    .bind(payload.sync_id)
+    .bind(&discord_guild_id)
+    .execute(tx.as_mut())
+    .await?;
     for member in &payload.members {
         upsert_member(&mut tx, &discord_guild_id, member, Some(payload.sync_id)).await?;
     }
 
     if payload.complete {
-        // Anyone this sync did not see has left. Rows touched after the sync's first chunk came
-        // from live gateway events (a join during the sync) and are spared.
+        // Anyone untouched since this sync started, and not seen by it, has left. Rows written
+        // after the start (live joins, an overlapping sync) are spared.
         sqlx::query(
             r#"
-            update discord_server_members
+            update discord_server_members m
             set left_at = now()
-            where discord_guild_id = $1
-              and left_at is null
-              and last_sync_id is distinct from $2
-              and updated_at < (
-                  select coalesce(min(seen.updated_at), now())
-                  from discord_server_members seen
-                  where seen.discord_guild_id = $1
-                    and seen.last_sync_id = $2
-              )
+            from discord_sync_runs run
+            where run.sync_id = $2
+              and run.discord_guild_id = $1
+              and m.discord_guild_id = $1
+              and m.left_at is null
+              and m.last_sync_id is distinct from $2
+              and m.updated_at < run.started_at
             "#,
         )
         .bind(&discord_guild_id)
         .bind(payload.sync_id)
         .execute(tx.as_mut())
         .await?;
+        sqlx::query("delete from discord_sync_runs where sync_id = $1")
+            .bind(payload.sync_id)
+            .execute(tx.as_mut())
+            .await?;
 
         sqlx::query(
             "update discord_servers set last_full_sync_at = now(), bot_present = true where discord_guild_id = $1",
@@ -280,7 +313,9 @@ async fn put_member(
     }
 
     let mut tx = state.db_pool.begin().await?;
-    ensure_server(&mut tx, &discord_guild_id).await?;
+    if !lock_if_linked(&mut tx, &discord_guild_id).await? {
+        return Ok(HttpResponse::NoContent().finish());
+    }
     upsert_member(&mut tx, &discord_guild_id, &payload, None).await?;
     tx.commit().await?;
 

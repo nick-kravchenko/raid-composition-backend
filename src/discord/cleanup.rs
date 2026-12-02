@@ -37,6 +37,22 @@ pub fn start(state: web::Data<AppState>) -> Cleanup {
 
 pub async fn purge(pool: &PgPool) -> Result<Purged, ApiError> {
     let mut tx = pool.begin().await?;
+    // A deleted guild no longer uses its server: release the link, so retention starts.
+    let released: Vec<String> = sqlx::query_scalar(
+        r#"
+        delete from guild_discord_links l
+        using guilds g
+        where g.id = l.guild_id
+          and g.deleted_at is not null
+        returning l.discord_guild_id
+        "#,
+    )
+    .fetch_all(tx.as_mut())
+    .await?;
+    for discord_guild_id in &released {
+        super::links::mark_unlinked_if_orphaned(&mut tx, discord_guild_id).await?;
+    }
+
     // Members cascade with their server. A linked server is never purged, even with the bot gone:
     // the link stays visible as "bot removed" until an admin unlinks.
     let servers = sqlx::query(
@@ -60,6 +76,11 @@ pub async fn purge(pool: &PgPool) -> Result<Purged, ApiError> {
     .execute(tx.as_mut())
     .await?
     .rows_affected();
+
+    // Syncs that never sent their final chunk.
+    sqlx::query("delete from discord_sync_runs where started_at < now() - interval '1 day'")
+        .execute(tx.as_mut())
+        .await?;
 
     let install_states = sqlx::query(
         "delete from discord_install_states where expires_at < now() - interval '1 day'",

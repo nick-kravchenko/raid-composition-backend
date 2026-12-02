@@ -5,7 +5,8 @@ use crate::state::AppState;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-pub async fn request_resync(state: &AppState, discord_guild_id: &str) {
+/// Errors are logged here; callers decide whether the user needs to know.
+pub async fn request_resync(state: &AppState, discord_guild_id: &str) -> Result<(), ()> {
     let url = format!(
         "{}/internal/v1/servers/{}/resync",
         state.config.internal.discord_bot_url.trim_end_matches('/'),
@@ -20,8 +21,14 @@ pub async fn request_resync(state: &AppState, discord_guild_id: &str) {
         .send()
         .await
     {
-        Ok(response) if response.status().is_success() => {}
-        Ok(response) => eprintln!("discord bot resync returned {}", response.status()),
-        Err(error) => eprintln!("discord bot resync request failed: {error}"),
+        Ok(response) if response.status().is_success() => Ok(()),
+        Ok(response) => {
+            eprintln!("discord bot resync returned {}", response.status());
+            Err(())
+        }
+        Err(error) => {
+            eprintln!("discord bot resync request failed: {error}");
+            Err(())
+        }
     }
 }

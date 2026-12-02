@@ -18,7 +18,12 @@ use crate::{
 };
 
 async fn migrated_state() -> web::Data<AppState> {
-    let config = Config::from_env().expect("deploy smoke environment should be complete");
+    migrated_state_with(|_| {}).await
+}
+
+async fn migrated_state_with(adjust: impl FnOnce(&mut Config)) -> web::Data<AppState> {
+    let mut config = Config::from_env().expect("deploy smoke environment should be complete");
+    adjust(&mut config);
     let db_pool = db::connect(&config.database)
         .await
         .expect("database should be reachable");
@@ -249,7 +254,31 @@ async fn deploy_smoke_discord_full_sync_marks_absent_members_left_and_spares_liv
     let (a, b, c) = (snowflake(), snowflake(), snowflake());
     let sync_uri = format!("/internal/v1/discord/servers/{server}/members/sync");
 
-    // First full sync sees A and B, in two chunks; members may arrive before the server itself.
+    // No guild links the server yet: member data is dropped.
+    let response = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&sync_uri)
+            .insert_header(auth.clone())
+            .set_json(json!({ "sync_id": Uuid::new_v4(), "complete": true, "members": [member(&a, None)] }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let stored: i64 = sqlx::query_scalar(
+        "select count(*) from discord_server_members where discord_guild_id = $1",
+    )
+    .bind(&server)
+    .fetch_one(&state.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+
+    let owner = insert_user(&state, "Owner").await;
+    let guild_id = insert_guild(&state).await;
+    link(&state, guild_id, &server, owner.id).await;
+
+    // First full sync sees A and B, in two chunks.
     let first = Uuid::new_v4();
     for (members, complete) in [
         (vec![member(&a, None)], false),
@@ -541,18 +570,14 @@ async fn deploy_smoke_discord_link_management_is_admin_only_and_state_bound() {
         assert_eq!(body["error"]["code"], expected);
     }
 
-    // Resync: not linked → 404; linked → 202, then 429 within five minutes.
+    // Resync: not linked → 404; raiders may not; admins may (the bot answers are tested apart).
     let resync = format!("/api/v1/guilds/{guild_id}/discord/resync");
     let response = test::call_service(&app, post(resync.clone(), &admin).to_request()).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let server = snowflake();
     link(&state, guild_id, &server, admin.id).await;
-    let response = test::call_service(&app, post(resync.clone(), &raider).to_request()).await;
+    let response = test::call_service(&app, post(resync, &raider).to_request()).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let response = test::call_service(&app, post(resync.clone(), &admin).to_request()).await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let response = test::call_service(&app, post(resync, &admin).to_request()).await;
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // A second site guild on the same server keeps the server linked after the first unlinks.
     let other_guild = insert_guild(&state).await;
@@ -580,6 +605,133 @@ async fn deploy_smoke_discord_link_management_is_admin_only_and_state_bound() {
     let response = test::call_service(&app, unlink(other_guild)).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(unlinked_since().await);
+}
+
+#[actix_web::test]
+#[ignore = "requires Postgres and Redis; runs in CI"]
+async fn deploy_smoke_discord_overlapping_syncs_and_bot_removal() {
+    let state = migrated_state().await;
+    let auth = bearer(&state);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .service(internal::scope()),
+    )
+    .await;
+    let owner = insert_user(&state, "Owner").await;
+    let guild_id = insert_guild(&state).await;
+    let server = snowflake();
+    link(&state, guild_id, &server, owner.id).await;
+    let (m1, m2) = (snowflake(), snowflake());
+    let sync_uri = format!("/internal/v1/discord/servers/{server}/members/sync");
+    let chunk = |sync: Uuid, complete: bool, members: Vec<Value>| {
+        test::TestRequest::post()
+            .uri(&sync_uri)
+            .insert_header(auth.clone())
+            .set_json(json!({ "sync_id": sync, "complete": complete, "members": members }))
+            .to_request()
+    };
+    let pause = || actix_web::rt::time::sleep(std::time::Duration::from_millis(20));
+
+    // Sync A sees M1, then sync B starts and sees M1 too, then A sees M2 and completes.
+    // B's retag of M1 happened after A started, so A must not mark M1 as left.
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    for request in [
+        chunk(a, false, vec![member(&m1, None)]),
+        chunk(b, false, vec![member(&m1, None)]),
+        chunk(a, true, vec![member(&m2, None)]),
+    ] {
+        let response = test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        pause().await;
+    }
+    assert!(!left_at_is_set(&state, &server, &m1).await);
+    assert!(!left_at_is_set(&state, &server, &m2).await);
+    let response = test::call_service(&app, chunk(b, true, vec![member(&m2, None)])).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!left_at_is_set(&state, &server, &m1).await);
+    assert!(!left_at_is_set(&state, &server, &m2).await);
+
+    // The bot is removed: nobody can be seen any more, so everyone counts as gone.
+    let response = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/internal/v1/discord/servers/{server}"))
+            .insert_header(auth.clone())
+            .set_json(json!({ "name": "Server", "icon": null, "bot_present": false }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(left_at_is_set(&state, &server, &m1).await);
+    assert!(left_at_is_set(&state, &server, &m2).await);
+}
+
+#[actix_web::test]
+#[ignore = "requires Postgres and Redis; runs in CI"]
+async fn deploy_smoke_discord_resync_reaches_the_bot_and_gives_back_the_cooldown_when_it_is_down() {
+    // A stand-in bot that accepts resync requests carrying the shared token.
+    let token = std::env::var("INTERNAL_API_TOKEN").expect("token");
+    let expected = format!("Bearer {token}");
+    let fake_bot = actix_web::HttpServer::new(move || {
+        let expected = expected.clone();
+        App::new().route(
+            "/internal/v1/servers/{id}/resync",
+            web::post().to(move |req: actix_web::HttpRequest| {
+                let ok = req
+                    .headers()
+                    .get("authorization")
+                    .is_some_and(|value| value.as_bytes() == expected.as_bytes());
+                async move {
+                    if ok {
+                        actix_web::HttpResponse::Accepted().finish()
+                    } else {
+                        actix_web::HttpResponse::Unauthorized().finish()
+                    }
+                }
+            }),
+        )
+    })
+    .workers(1)
+    .bind(("127.0.0.1", 0))
+    .unwrap();
+    let address = fake_bot.addrs()[0];
+    actix_web::rt::spawn(fake_bot.run());
+
+    let up = migrated_state_with(|config| {
+        config.internal.discord_bot_url = format!("http://{address}");
+    })
+    .await;
+    let down = migrated_state_with(|config| {
+        config.internal.discord_bot_url = "http://127.0.0.1:9".to_string();
+    })
+    .await;
+    let admin = insert_user(&up, "Admin").await;
+    let post = |guild: Uuid| {
+        test::TestRequest::post()
+            .uri(&format!("/api/v1/guilds/{guild}/discord/resync"))
+            .cookie(admin.cookie.clone())
+            .insert_header(("X-CSRF-Token", admin.csrf.clone()))
+            .to_request()
+    };
+
+    let reachable = insert_guild(&up).await;
+    insert_membership(&up, reachable, admin.id, "admin").await;
+    link(&up, reachable, &snowflake(), admin.id).await;
+    let app = test::init_service(App::new().app_data(up).service(routes::api_v1())).await;
+    let response = test::call_service(&app, post(reachable)).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let response = test::call_service(&app, post(reachable)).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let unreachable = insert_guild(&down).await;
+    insert_membership(&down, unreachable, admin.id, "admin").await;
+    link(&down, unreachable, &snowflake(), admin.id).await;
+    let app = test::init_service(App::new().app_data(down).service(routes::api_v1())).await;
+    for _ in 0..2 {
+        let response = test::call_service(&app, post(unreachable)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }
 
 #[actix_web::test]
@@ -619,7 +771,26 @@ async fn deploy_smoke_discord_cleanup_keeps_linked_servers_and_purges_after_thir
             .unwrap();
     }
 
+    // A deleted guild's link is released and its server starts the 30-day clock.
+    let deleted_guild = insert_guild(&state).await;
+    let orphan = snowflake();
+    link(&state, deleted_guild, &orphan, user.id).await;
+    sqlx::query("update guilds set deleted_at = now() where id = $1")
+        .bind(deleted_guild)
+        .execute(pool)
+        .await
+        .unwrap();
+
     cleanup::purge(pool).await.unwrap();
+
+    let orphan_unlinked: bool = sqlx::query_scalar(
+        "select unlinked_since is not null from discord_servers where discord_guild_id = $1",
+    )
+    .bind(&orphan)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(orphan_unlinked);
 
     let exists = |table: &'static str, column: &'static str, id: String| async move {
         sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(

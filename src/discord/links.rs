@@ -272,10 +272,8 @@ pub async fn install_callback(
     if let Some(previous) = previous.filter(|previous| *previous != installed.id) {
         mark_unlinked_if_orphaned(&mut tx, &previous).await?;
     }
-    tx.commit().await?;
-
     audit(
-        &state,
+        &mut tx,
         &req,
         &context,
         "discord.server_linked",
@@ -283,7 +281,10 @@ pub async fn install_callback(
         &installed.id,
     )
     .await?;
-    bot_client::request_resync(&state, &installed.id).await;
+    tx.commit().await?;
+
+    // The bot also syncs when it joins; a failed request here only delays names.
+    let _ = bot_client::request_resync(&state, &installed.id).await;
 
     let guild_code: String = sqlx::query_scalar("select code from guilds where id = $1")
         .bind(guild_id)
@@ -344,7 +345,23 @@ pub async fn resync(
         });
     };
 
-    bot_client::request_resync(&state, &discord_guild_id).await;
+    if bot_client::request_resync(&state, &discord_guild_id)
+        .await
+        .is_err()
+    {
+        // Give the cooldown back, so the admin can retry once the bot is up.
+        sqlx::query(
+            "update guild_discord_links set resync_requested_at = null where guild_id = $1",
+        )
+        .bind(guild_id)
+        .execute(&state.db_pool)
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "discord.bot_unavailable",
+            "The Discord bot is not reachable right now. Try again shortly.",
+        ));
+    }
     Ok(with_cookie(HttpResponse::Accepted(), refreshed).finish())
 }
 
@@ -368,12 +385,8 @@ pub async fn unlink(
     .await?;
     if let Some(discord_guild_id) = &removed {
         mark_unlinked_if_orphaned(&mut tx, discord_guild_id).await?;
-    }
-    tx.commit().await?;
-
-    if let Some(discord_guild_id) = &removed {
         audit(
-            &state,
+            &mut tx,
             &req,
             &context,
             "discord.server_unlinked",
@@ -382,10 +395,11 @@ pub async fn unlink(
         )
         .await?;
     }
+    tx.commit().await?;
     Ok(with_cookie(HttpResponse::NoContent(), refreshed).finish())
 }
 
-async fn mark_unlinked_if_orphaned(
+pub(crate) async fn mark_unlinked_if_orphaned(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     discord_guild_id: &str,
 ) -> Result<(), ApiError> {
@@ -405,7 +419,7 @@ async fn mark_unlinked_if_orphaned(
 }
 
 async fn audit(
-    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &HttpRequest,
     context: &auth::AuthContext,
     event: &str,
@@ -417,8 +431,8 @@ async fn audit(
         .headers()
         .get(actix_web::http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
-    auth::write_audit_event(
-        &state.db_pool,
+    auth::write_audit_event_tx(
+        tx,
         Some(context.user_id),
         Some(context.session_id),
         event,

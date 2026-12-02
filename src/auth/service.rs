@@ -1046,7 +1046,7 @@ pub(crate) async fn write_audit_event(
     Ok(())
 }
 
-async fn write_audit_event_tx(
+pub(crate) async fn write_audit_event_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Option<Uuid>,
     session_id: Option<Uuid>,
